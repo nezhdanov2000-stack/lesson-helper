@@ -1,0 +1,7 @@
+faster-whisper
+nvidia-cublas-cu12
+nvidia-cudnn-cu12==9.*
+yt-dlp
+google-api-python-client
+google-auth-oauthlib
+google-genai

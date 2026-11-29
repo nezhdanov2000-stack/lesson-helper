@@ -1,0 +1,9 @@
+[Unit]
+Description=Lesson helper: YouTube -> transcript -> Gemini -> Google Drive
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/lesson-helper/helper.sh run
+Nice=10
+TimeoutStartSec=3h

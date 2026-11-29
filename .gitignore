@@ -1,0 +1,11 @@
+# секреты и личные данные — никогда не коммитить
+client_secret*.json
+token*.json
+gemini_key.txt
+config.json
+state.json
+*.tmp
+helper.log
+.lock
+__pycache__/
+*.pyc
