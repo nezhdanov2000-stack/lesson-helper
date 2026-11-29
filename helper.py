@@ -315,7 +315,7 @@ class Google:
             body={"values": [[
                 student,
                 f"=COUNTUNIQUE({tab}!A2:A)",
-                f"=IFERROR(MAX({tab}!A2:A),\"\")",
+                f"=IFERROR(TEXT(MAX({tab}!A2:A),\"yyyy-mm-dd\"),\"\")",
                 f"=COUNTA({tab}!B2:B)",
             ]]},
         ).execute()
@@ -340,6 +340,7 @@ def analyze(transcript: str, student: str, date: str, cfg: dict) -> dict:
         details: str
 
     class Analysis(BaseModel):
+        lesson_title: str
         summary: str
         topics: list[Topic]
         key_points: list[str]
@@ -356,6 +357,7 @@ def analyze(transcript: str, student: str, date: str, cfg: dict) -> dict:
 Пиши ответ на русском языке, даже если занятие шло на другом языке.
 
 Верни:
+- lesson_title: короткое название урока по главной теме (3–7 слов, без даты и имени);
 - summary: краткий пересказ занятия (5–10 предложений);
 - topics: пройденные темы по порядку; title — короткое название темы (как в учебной программе,
   чтобы одинаковые темы на разных занятиях назывались одинаково), start — время начала темы
@@ -440,8 +442,12 @@ def process(g: Google, b: dict, cfg: dict, model_holder: dict) -> dict:
     video = g.video(vid)
     if not video:
         return {"status": "wait", "reason": "видео пока не найдено"}
-    if video["status"].get("uploadStatus") != "processed":
-        return {"status": "wait", "reason": f"YouTube ещё обрабатывает ({video['status'].get('uploadStatus')})"}
+    upload = video["status"].get("uploadStatus")
+    if upload in ("failed", "rejected", "deleted"):
+        return {"status": "failed", "reason": f"YouTube не сохранил запись ({upload})"}
+    # Полной обработки в Studio (превью, качества) ждать не нужно: звук записи трансляции
+    # обычно доступен сразу после её завершения. Не получилось скачать — подождём.
+    processed = upload == "processed"
 
     ev = g.lesson_event(start, end, cfg)
     student = student_name(ev["summary"]) if ev else cfg["unknown_student"]
@@ -457,6 +463,10 @@ def process(g: Google, b: dict, cfg: dict, model_holder: dict) -> dict:
             model_holder["model"] = tr.load_model()
         segs, duration = tr.transcribe_segments(model_holder["model"], audio,
                                                 verbose=False, language=None)
+    expected = (end - start).total_seconds()
+    if not processed and expected > 120 and duration < 0.9 * expected:
+        return {"status": "wait",
+                "reason": f"YouTube отдал неполную запись ({hms(duration)} из {hms(expected)})"}
     if not segs:
         return {"status": "done", "student": student, "reason": "в записи не найдено речи"}
     transcript = "\n".join(f"[{hms(s)}] {t}" for s, _, t in segs)
@@ -483,7 +493,8 @@ def process(g: Google, b: dict, cfg: dict, model_holder: dict) -> dict:
 
     # 5. YouTube: название и плейлист ученика
     if cfg["rename_on_youtube"]:
-        g.rename_video(video, f"{date} {student} — {a['topics'][0]['title'] if a['topics'] else 'занятие'}")
+        title = a.get("lesson_title") or (a["topics"][0]["title"] if a["topics"] else "занятие")
+        g.rename_video(video, f"{date} {student} — {title}")
     if cfg["add_to_playlist"] and student != cfg["unknown_student"]:
         g.add_to_playlist(g.playlist_for(f"Занятия — {student}"), vid)
 
