@@ -19,5 +19,7 @@
   "stream_key_name": "",
   "local_recordings_dir": "",
   "delete_local_after_processing": true,
-  "orphan_recording_minutes": 20
+  "orphan_recording_minutes": 20,
+  "process_hours": "",
+  "max_wait_hours": 24
 }

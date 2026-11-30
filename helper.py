@@ -5,6 +5,7 @@
   helper.sh check    — проверить настройки и доступы
   helper.sh status   — показать последние трансляции и к какому ученику они относятся
   helper.sh run      — обработать новые завершённые трансляции (запускается по таймеру)
+  helper.sh run --now — то же, не дожидаясь ночного окна (process_hours)
   helper.sh prepare  — только подготовить следующую трансляцию (таймер каждые 2 минуты)
 """
 from __future__ import annotations
@@ -76,6 +77,11 @@ DEFAULT_CONFIG = {
     "delete_local_after_processing": True,
     # Запись без трансляции на YouTube обрабатывается, когда она не менялась столько минут
     "orphan_recording_minutes": 20,
+    # Когда расшифровывать (нагружает видеокарту): "01:00-08:00" — только ночью, пусто — сразу.
+    # Следующая трансляция на YouTube готовится всегда. Запись, которая ждёт дольше
+    # max_wait_hours (например, компьютер ночью был выключен), обрабатывается в любое время.
+    "process_hours": "",
+    "max_wait_hours": 24,
 }
 
 VIDEO_EXT = {".mp4", ".mkv", ".mov", ".flv", ".ts"}
@@ -149,6 +155,17 @@ def local_recordings(cfg: dict) -> list[tuple[Path, dt.datetime, dt.datetime]]:
             start = dt.datetime.fromtimestamp(f.stat().st_ctime).astimezone()
         out.append((f, start, end))
     return sorted(out, key=lambda x: x[1])
+
+
+def in_process_hours(cfg: dict, now: dt.datetime | None = None) -> bool:
+    """Сейчас разрешено расшифровывать? Окно вида "01:00-08:00" (может переходить через полночь)."""
+    from zoneinfo import ZoneInfo
+    window = (cfg.get("process_hours") or "").strip()
+    if not window:
+        return True
+    a, b = [dt.time.fromisoformat(x.strip()) for x in window.split("-")]
+    t = (now or dt.datetime.now(ZoneInfo(cfg["timezone"]))).time()
+    return a <= t < b if a <= b else (t >= a or t < b)
 
 
 def is_finished(end: dt.datetime, minutes: float = 1) -> bool:
@@ -651,7 +668,7 @@ def run_one(state: dict, key: str, cfg: dict, fn) -> None:
     log.info("%s: %s %s", key, result["status"], result.get("reason") or result.get("notes", ""))
 
 
-def cmd_run(cfg: dict) -> None:
+def cmd_run(cfg: dict, force: bool = False) -> None:
     lock = open(LOCK_FILE, "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -673,6 +690,19 @@ def cmd_run(cfg: dict) -> None:
     state = load_state()
     since = parse_time(cfg["start_from"])
     model_holder: dict = {}
+    now = dt.datetime.now(dt.timezone.utc)
+    window_open = force or in_process_hours(cfg)
+
+    def allowed(key: str, ended: dt.datetime) -> bool:
+        """Вне ночного окна запись ждёт — если только не ждёт уже слишком долго."""
+        if window_open or now - ended > dt.timedelta(hours=cfg["max_wait_hours"]):
+            return True
+        if state.get(key, {}).get("status") != "postponed":
+            state[key] = {**state.get(key, {}), "status": "postponed"}
+            save_state(state)
+            log.info("%s: обработка отложена до %s", key, cfg["process_hours"])
+        return False
+
     recordings = [r for r in local_recordings(cfg) if r[1] >= since]
     broadcasts = sorted(g.completed_broadcasts(), key=lambda x: x["snippet"].get("actualStartTime", ""))
     for b in broadcasts:
@@ -687,6 +717,9 @@ def cmd_run(cfg: dict) -> None:
                 if local and is_finished(local[2]):
                     remove_recording(local[0], cfg)
             continue
+        ended = parse_time(b["snippet"].get("actualEndTime") or st)
+        if not allowed(vid, ended):
+            continue
         run_one(state, vid, cfg, lambda: process(g, b, cfg, model_holder, recordings))
 
     # Записи OBS без трансляции на YouTube: YouTube ничего не записал — делаем конспект сами
@@ -700,6 +733,8 @@ def cmd_run(cfg: dict) -> None:
             continue  # у записи есть трансляция — она обработана выше
         if not is_finished(end, cfg["orphan_recording_minutes"]):
             continue  # YouTube мог ещё не закрыть трансляцию — подождём
+        if not allowed(key, end):
+            continue
         run_one(state, key, cfg, lambda: process_local(g, path, start, end, cfg, model_holder))
 
 
@@ -717,7 +752,7 @@ def cmd_status(cfg: dict) -> None:
         end = parse_time(b["snippet"].get("actualEndTime") or st)
         ev = g.lesson_event(start, end, cfg)
         who = student_name(ev["summary"]) if ev else cfg["unknown_student"]
-        mark = state.get(b["id"], {}).get("status") or ("пропуск (до start_from)" if start < since else "новая")
+        mark = {"postponed": f"ждёт ночи ({cfg['process_hours']})"}.get(state.get(b["id"], {}).get("status"), state.get(b["id"], {}).get("status")) or ("пропуск (до start_from)" if start < since else "новая")
         print(f"{start.astimezone(tz):%Y-%m-%d %H:%M}  {b['id']}  {who:<15} {mark}  | {b['snippet']['title']}")
 
 
@@ -797,7 +832,7 @@ def main() -> None:
     elif cmd == "status":
         cmd_status(cfg)
     elif cmd == "run":
-        cmd_run(cfg)
+        cmd_run(cfg, force="--now" in sys.argv[2:])
     elif cmd == "prepare":
         # Лёгкая проверка (таймер каждые 2 минуты): следующая трансляция должна быть готова,
         # даже если занятия идут одно за другим.
