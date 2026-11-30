@@ -66,6 +66,8 @@ DEFAULT_CONFIG = {
     "gemini_model": "gemini-3.8-flash",
     "gemini_fallback_models": ["gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash"],
     "max_attempts": 20,
+    # Название ключа трансляции в YouTube Studio (пусто — ключ последней трансляции)
+    "stream_key_name": "",
 }
 
 log = logging.getLogger("lesson-helper")
@@ -226,6 +228,41 @@ class Google:
             "resourceId": {"kind": "youtube#video", "videoId": video_id},
         }}).execute()
 
+    def ensure_next_broadcast(self, cfg: dict) -> str | None:
+        """Держит наготове следующую трансляцию, привязанную к ключу из OBS.
+
+        Ключ трансляции сам эфир не создаёт: если прошлая трансляция завершилась, а новой нет,
+        YouTube принимает сигнал из OBS, но ничего не записывает. Поэтому заранее создаём
+        трансляцию с автостартом и автостопом — она запустится сама при Start Streaming."""
+        upcoming = self.yt.liveBroadcasts().list(
+            part="contentDetails", broadcastStatus="upcoming", maxResults=50).execute().get("items", [])
+        streams = self.yt.liveStreams().list(part="snippet", mine=True, maxResults=50).execute().get("items", [])
+        key_name = cfg.get("stream_key_name")
+        stream = next((x for x in streams if x["snippet"]["title"] == key_name), None) if key_name else None
+        if stream is None:  # ключ, к которому была привязана последняя трансляция
+            last = self.yt.liveBroadcasts().list(part="contentDetails", broadcastStatus="all",
+                                                 maxResults=1).execute().get("items", [])
+            sid = last[0]["contentDetails"].get("boundStreamId") if last else None
+            stream = next((x for x in streams if x["id"] == sid), None)
+        if stream is None:
+            log.warning("Не нашёл ключ трансляции — следующую трансляцию не создаю")
+            return None
+        for b in upcoming:
+            cd = b.get("contentDetails", {})
+            if cd.get("boundStreamId") == stream["id"] and cd.get("enableAutoStart"):
+                return b["id"]
+        start = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=5)).isoformat()
+        b = self.yt.liveBroadcasts().insert(part="snippet,status,contentDetails", body={
+            "snippet": {"title": "Занятие", "scheduledStartTime": start},
+            "status": {"privacyStatus": "unlisted", "selfDeclaredMadeForKids": False},
+            "contentDetails": {"enableAutoStart": True, "enableAutoStop": True,
+                               "enableDvr": True, "recordFromStart": True,
+                               "latencyPreference": "low"},
+        }).execute()
+        self.yt.liveBroadcasts().bind(part="id,contentDetails", id=b["id"], streamId=stream["id"]).execute()
+        log.info("Создана следующая трансляция %s (ключ «%s», автостарт)", b["id"], stream["snippet"]["title"])
+        return b["id"]
+
     # ---- Календарь
     def lesson_event(self, start: dt.datetime, end: dt.datetime, cfg: dict) -> dict | None:
         early = dt.timedelta(minutes=cfg["early_start_minutes"])
@@ -246,6 +283,10 @@ class Google:
                 continue
             ev_start = parse_time(ev["start"]["dateTime"])
             ev_end = parse_time(ev["end"]["dateTime"])
+            # Трансляция должна НАЧАТЬСЯ во время занятия (или чуть раньше него),
+            # иначе соседнее занятие «перехватит» запись, которая на него заползла.
+            if not (ev_start - early <= start < ev_end):
+                continue
             overlap = min(end, ev_end) - max(start, ev_start - early)
             if overlap > best_overlap:
                 best, best_overlap = ev, overlap
@@ -517,6 +558,11 @@ def cmd_run(cfg: dict) -> None:
         notify("Помощник занятий: нужен вход в Google",
                f"{e}. Запусти в терминале: ~/lesson-helper/helper.sh auth")
         return
+    try:
+        g.ensure_next_broadcast(cfg)
+    except Exception as e:  # noqa: BLE001
+        log.error("Не удалось подготовить следующую трансляцию: %s", e)
+        notify("Помощник занятий", f"Не удалось подготовить трансляцию на YouTube: {e}")
     state = load_state()
     since = parse_time(cfg["start_from"])
     model_holder: dict = {}
