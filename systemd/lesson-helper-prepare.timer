@@ -1,0 +1,10 @@
+[Unit]
+Description=Keep the next YouTube broadcast ready (every 2 minutes)
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=2min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

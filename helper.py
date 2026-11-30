@@ -5,6 +5,7 @@
   helper.sh check    — проверить настройки и доступы
   helper.sh status   — показать последние трансляции и к какому ученику они относятся
   helper.sh run      — обработать новые завершённые трансляции (запускается по таймеру)
+  helper.sh prepare  — только подготовить следующую трансляцию (таймер каждые 2 минуты)
 """
 from __future__ import annotations
 
@@ -684,6 +685,15 @@ def main() -> None:
         cmd_status(cfg)
     elif cmd == "run":
         cmd_run(cfg)
+    elif cmd == "prepare":
+        # Лёгкая проверка (таймер каждые 2 минуты): следующая трансляция должна быть готова,
+        # даже если занятия идут одно за другим.
+        try:
+            Google().ensure_next_broadcast(cfg)
+        except NeedLogin as e:
+            log.error("%s — нужен повторный вход", e)
+        except Exception as e:  # noqa: BLE001
+            log.error("Не удалось подготовить следующую трансляцию: %s", e)
     else:
         print(__doc__)
 

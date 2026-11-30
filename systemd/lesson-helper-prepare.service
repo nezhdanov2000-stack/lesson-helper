@@ -1,0 +1,8 @@
+[Unit]
+Description=Lesson helper: keep the next YouTube broadcast ready
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/lesson-helper/helper.sh prepare
+TimeoutStartSec=2min

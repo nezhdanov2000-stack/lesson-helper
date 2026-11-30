@@ -128,9 +128,9 @@ read -rsp "Gemini key: " k && printf '%s' "$k" > ~/lesson-helper/gemini_key.txt 
 ```bash
 ~/lesson-helper/helper.sh check     # все ✓ — можно включать
 mkdir -p ~/.config/systemd/user
-cp ~/lesson-helper/systemd/lesson-helper.* ~/.config/systemd/user/
+cp ~/lesson-helper/systemd/lesson-helper* ~/.config/systemd/user/
 systemctl --user daemon-reload
-systemctl --user enable --now lesson-helper.timer
+systemctl --user enable --now lesson-helper.timer lesson-helper-prepare.timer
 ```
 
 Таймер работает, пока вы вошли в систему. Чтобы работал и без входа: `loginctl enable-linger $USER`.
@@ -143,6 +143,7 @@ systemctl --user enable --now lesson-helper.timer
 | `./helper.sh check` | проверка файлов, доступов, Диска и Gemini |
 | `./helper.sh status` | последние трансляции и к какому ученику они отнесены |
 | `./helper.sh run` | обработать новые трансляции сейчас |
+| `./helper.sh prepare` | только подготовить следующую трансляцию (таймер каждые 2 минуты) |
 | `./transcribe.sh <ссылка или файл>` | только расшифровка одной записи в `.txt` и `.srt` |
 
 Журнал — `helper.log`, состояние — `state.json`
