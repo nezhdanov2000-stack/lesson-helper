@@ -1,4 +1,4 @@
-"""Помощник для занятий: YouTube → Календарь → расшифровка → Gemini → Google Диск.
+"""Помощник для занятий: YouTube (или запись OBS) → Календарь → расшифровка → Gemini → Google Диск.
 
 Команды:
   helper.sh auth     — один раз: дать доступ к YouTube, Календарю и Диску
@@ -69,7 +69,16 @@ DEFAULT_CONFIG = {
     "max_attempts": 20,
     # Название ключа трансляции в YouTube Studio (пусто — ключ последней трансляции)
     "stream_key_name": "",
+    # Папка записей OBS («Записывать при трансляции»). Пусто — локальные записи не используются.
+    # Запись берётся для расшифровки вместо скачивания с YouTube и удаляется после обработки;
+    # если YouTube трансляцию не записал, конспект всё равно делается из локальной записи.
+    "local_recordings_dir": "",
+    "delete_local_after_processing": True,
+    # Запись без трансляции на YouTube обрабатывается, когда она не менялась столько минут
+    "orphan_recording_minutes": 20,
 }
+
+VIDEO_EXT = {".mp4", ".mkv", ".mov", ".flv", ".ts"}
 
 log = logging.getLogger("lesson-helper")
 
@@ -120,6 +129,43 @@ def student_name(summary: str) -> str:
 
 def video_url(video_id: str, t: int | None = None) -> str:
     return f"https://youtu.be/{video_id}" + (f"?t={t}" if t else "")
+
+
+def local_recordings(cfg: dict) -> list[tuple[Path, dt.datetime, dt.datetime]]:
+    """Записи OBS: (файл, начало, конец). Начало — из имени файла OBS
+    («2026-11-30 19-57-50.mp4», местное время компьютера), конец — время изменения файла."""
+    folder = Path(cfg.get("local_recordings_dir") or "").expanduser()
+    if not cfg.get("local_recordings_dir") or not folder.is_dir():
+        return []
+    out = []
+    for f in folder.iterdir():
+        if f.suffix.lower() not in VIDEO_EXT or not f.is_file():
+            continue
+        end = dt.datetime.fromtimestamp(f.stat().st_mtime).astimezone()
+        m = re.search(r"(\d{4}-\d{2}-\d{2})[ _](\d{2})-(\d{2})-(\d{2})", f.name)
+        if m:
+            start = dt.datetime.strptime(f"{m[1]} {m[2]}:{m[3]}:{m[4]}", "%Y-%m-%d %H:%M:%S").astimezone()
+        else:
+            start = dt.datetime.fromtimestamp(f.stat().st_ctime).astimezone()
+        out.append((f, start, end))
+    return sorted(out, key=lambda x: x[1])
+
+
+def is_finished(end: dt.datetime, minutes: float = 1) -> bool:
+    """Файл не менялся minutes минут — OBS его дописал."""
+    return dt.datetime.now().astimezone() - end > dt.timedelta(minutes=minutes)
+
+
+def matching_recording(start: dt.datetime, recordings) -> tuple | None:
+    """Запись OBS, начатая одновременно с трансляцией (± 5 минут)."""
+    best = min(recordings, key=lambda r: abs(r[1] - start), default=None)
+    return best if best and abs(best[1] - start) <= dt.timedelta(minutes=5) else None
+
+
+def remove_recording(path: Path | None, cfg: dict) -> None:
+    if path and cfg.get("delete_local_after_processing", True) and path.exists():
+        path.unlink()
+        log.info("Локальная запись удалена: %s", path.name)
 
 
 # ---------------------------------------------------------------- Google
@@ -434,17 +480,25 @@ def analyze(transcript: str, student: str, date: str, cfg: dict) -> dict:
 
 
 # ---------------------------------------------------------------- документы
-def notes_html(a: dict, student: str, date: str, time_range: str, video_id: str,
+def at_time(video_id: str | None, stamp: str, sec: float) -> str:
+    """Таймкод: ссылка на момент видео или просто текст, если видео на YouTube нет."""
+    e = html.escape
+    return f'<a href="{video_url(video_id, int(sec))}">{e(stamp)}</a>' if video_id else e(stamp)
+
+
+def notes_html(a: dict, student: str, date: str, time_range: str, video_id: str | None,
                transcript_url: str) -> str:
     e = html.escape
     li = lambda items: "".join(f"<li>{e(i)}</li>" for i in items)
     topics = "".join(
-        f'<li><b>{e(t["title"])}</b> — <a href="{video_url(video_id, hms_to_sec(t["start"]))}">'
-        f'{e(t["start"])}</a><br>{e(t["details"])}</li>' for t in a["topics"])
+        f'<li><b>{e(t["title"])}</b> — {at_time(video_id, t["start"], hms_to_sec(t["start"]))}'
+        f'<br>{e(t["details"])}</li>' for t in a["topics"])
+    video = (f'<a href="{video_url(video_id)}">{video_url(video_id)}</a>' if video_id
+             else "на YouTube не записалось (конспект сделан из записи на компьютере)")
     parts = [
         f"<h1>{e(student)} — {e(date)}</h1>",
         f"<p>Время: {e(time_range)}<br>"
-        f'Видео: <a href="{video_url(video_id)}">{video_url(video_id)}</a><br>'
+        f"Видео: {video}<br>"
         f'Полная расшифровка: <a href="{transcript_url}">открыть</a></p>',
         f"<h2>Краткое содержание</h2><p>{e(a['summary'])}</p>",
         f"<h2>Пройденные темы</h2><ol>{topics}</ol>",
@@ -460,63 +514,98 @@ def notes_html(a: dict, student: str, date: str, time_range: str, video_id: str,
     return "<html><meta charset='utf-8'><body>" + "".join(parts) + "</body></html>"
 
 
-def transcript_html(segs, student: str, date: str, video_id: str) -> str:
+def transcript_html(segs, student: str, date: str, video_id: str | None) -> str:
     e = html.escape
-    lines = "".join(
-        f'<p><a href="{video_url(video_id, int(s))}">[{hms(s)}]</a> {e(t)}</p>' for s, _, t in segs)
+    lines = "".join(f"<p>{at_time(video_id, f'[{hms(s)}]', s)} {e(t)}</p>" for s, _, t in segs)
     return (f"<html><meta charset='utf-8'><body><h1>{e(student)} — {e(date)}: расшифровка</h1>"
             f"{lines}</body></html>")
 
 
 # ---------------------------------------------------------------- обработка
-def process(g: Google, b: dict, cfg: dict, model_holder: dict) -> dict:
+def transcribe_file(audio: Path, model_holder: dict):
     import transcribe as tr
-    from zoneinfo import ZoneInfo
+    if "model" not in model_holder:
+        model_holder["model"] = tr.load_model()
+    return tr.transcribe_segments(model_holder["model"], audio, verbose=False, language=None)
+
+
+def process(g: Google, b: dict, cfg: dict, model_holder: dict, recordings) -> dict:
+    """Завершённая трансляция YouTube. Звук — из локальной записи OBS, если она есть,
+    иначе скачивается с YouTube во временную папку."""
+    import transcribe as tr
 
     vid = b["id"]
     start = parse_time(b["snippet"]["actualStartTime"])
     end = parse_time(b["snippet"].get("actualEndTime") or b["snippet"]["actualStartTime"])
-    tz = ZoneInfo(cfg["timezone"])
-    lstart, lend = start.astimezone(tz), end.astimezone(tz)
-    date = lstart.strftime("%Y-%m-%d")
-    time_range = f"{lstart:%H:%M}–{lend:%H:%M}"
 
     video = g.video(vid)
     if not video:
         return {"status": "wait", "reason": "видео пока не найдено"}
     upload = video["status"].get("uploadStatus")
-    if upload in ("failed", "rejected", "deleted"):
+    local = matching_recording(start, recordings)
+    if upload in ("failed", "rejected", "deleted") and not local:
         return {"status": "failed", "reason": f"YouTube не сохранил запись ({upload})"}
-    # Полной обработки в Studio (превью, качества) ждать не нужно: звук записи трансляции
-    # обычно доступен сразу после её завершения. Не получилось скачать — подождём.
-    processed = upload == "processed"
 
+    if local:
+        if not is_finished(local[2]):
+            return {"status": "wait", "reason": "OBS ещё дописывает запись"}
+        log.info("%s: беру звук из локальной записи %s", vid, local[0].name)
+        segs, duration = transcribe_file(local[0], model_holder)
+    else:
+        # Полной обработки в Studio ждать не нужно: звук записи трансляции обычно доступен
+        # сразу после её завершения. Не получилось скачать — подождём.
+        with tempfile.TemporaryDirectory(prefix="lesson-audio-") as tmp:
+            try:
+                audio, _ = tr.download_audio(video_url(vid), Path(tmp))
+            except SystemExit as e:
+                return {"status": "wait", "reason": str(e)}
+            segs, duration = transcribe_file(audio, model_holder)
+        expected = (end - start).total_seconds()
+        if upload != "processed" and expected > 120 and duration < 0.9 * expected:
+            return {"status": "wait",
+                    "reason": f"YouTube отдал неполную запись ({hms(duration)} из {hms(expected)})"}
+    ok_video = video if upload not in ("failed", "rejected", "deleted") else None
+    result = finish(g, cfg, start, end, segs, duration, ok_video)
+    if result["status"] == "done" and local:
+        remove_recording(local[0], cfg)
+    return result
+
+
+def process_local(g: Google, path: Path, start: dt.datetime, end: dt.datetime,
+                  cfg: dict, model_holder: dict) -> dict:
+    """Запись OBS, для которой на YouTube нет трансляции (YouTube ничего не записал)."""
+    log.info("%s: трансляции на YouTube нет — делаю конспект из локальной записи", path.name)
+    segs, duration = transcribe_file(path, model_holder)
+    result = finish(g, cfg, start, start + dt.timedelta(seconds=duration) if duration else end,
+                    segs, duration, None)
+    if result["status"] == "done":
+        notify("Помощник занятий",
+               f"YouTube не записал занятие {start:%d.%m %H:%M}, конспект сделан из записи на компьютере")
+        remove_recording(path, cfg)
+    return result
+
+
+def finish(g: Google, cfg: dict, start: dt.datetime, end: dt.datetime, segs, duration: float,
+           video: dict | None) -> dict:
+    """Ученик по календарю → Gemini → Google Диск → таблица → YouTube."""
+    from zoneinfo import ZoneInfo
+
+    vid = video["id"] if video else None
+    tz = ZoneInfo(cfg["timezone"])
+    lstart, lend = start.astimezone(tz), end.astimezone(tz)
+    date = lstart.strftime("%Y-%m-%d")
+    time_range = f"{lstart:%H:%M}–{lend:%H:%M}"
     ev = g.lesson_event(start, end, cfg)
     student = student_name(ev["summary"]) if ev else cfg["unknown_student"]
-    log.info("%s: %s %s → %s", vid, date, time_range, student)
-
-    # 1. Звук с YouTube → текст (звук удаляется сразу после расшифровки)
-    with tempfile.TemporaryDirectory(prefix="lesson-audio-") as tmp:
-        try:
-            audio, _ = tr.download_audio(video_url(vid), Path(tmp))
-        except SystemExit as e:
-            return {"status": "wait", "reason": str(e)}
-        if "model" not in model_holder:
-            model_holder["model"] = tr.load_model()
-        segs, duration = tr.transcribe_segments(model_holder["model"], audio,
-                                                verbose=False, language=None)
-    expected = (end - start).total_seconds()
-    if not processed and expected > 120 and duration < 0.9 * expected:
-        return {"status": "wait",
-                "reason": f"YouTube отдал неполную запись ({hms(duration)} из {hms(expected)})"}
+    log.info("%s: %s %s → %s", vid or "локальная запись", date, time_range, student)
     if not segs:
         return {"status": "done", "student": student, "reason": "в записи не найдено речи"}
     transcript = "\n".join(f"[{hms(s)}] {t}" for s, _, t in segs)
 
-    # 2. Анализ Gemini
+    # 1. Анализ Gemini
     a = analyze(transcript, student, date, cfg)
 
-    # 3. Google Диск: папка ученика, расшифровка, конспект
+    # 2. Google Диск: папка ученика, расшифровка, конспект
     root = g.folder(cfg["drive_root_folder"])
     sfolder = g.folder(student, root)
     t_url = g.html_doc(f"{date} {lstart:%H-%M} {student} — расшифровка",
@@ -524,25 +613,42 @@ def process(g: Google, b: dict, cfg: dict, model_holder: dict) -> dict:
     n_url = g.html_doc(f"{date} {lstart:%H-%M} {student} — конспект",
                        notes_html(a, student, date, time_range, vid, t_url), sfolder)
 
-    # 4. Таблица статистики тем
+    # 3. Таблица статистики тем
     sid = g.stats_sheet(cfg["stats_sheet_name"], root)
     g.ensure_student_tab(sid, student)
-    rows = [[date, t["title"],
-             f'=HYPERLINK("{video_url(vid, hms_to_sec(t["start"]))}","{t["start"]}")',
-             f'=HYPERLINK("{n_url}","конспект")'] for t in a["topics"]] or \
+    moment = (lambda t: f'=HYPERLINK("{video_url(vid, hms_to_sec(t["start"]))}","{t["start"]}")') if vid \
+        else (lambda t: t["start"])
+    rows = [[date, t["title"], moment(t), f'=HYPERLINK("{n_url}","конспект")'] for t in a["topics"]] or \
            [[date, "(темы не выделены)", "", f'=HYPERLINK("{n_url}","конспект")']]
     g.append_topics(sid, student, rows)
 
-    # 5. YouTube: название и плейлист ученика
-    if cfg["rename_on_youtube"]:
+    # 4. YouTube: название и плейлист ученика
+    if video and cfg["rename_on_youtube"]:
         title = a.get("lesson_title") or (a["topics"][0]["title"] if a["topics"] else "занятие")
         g.rename_video(video, f"{date} {student} — {title}")
-    if cfg["add_to_playlist"] and student != cfg["unknown_student"]:
+    if video and cfg["add_to_playlist"] and student != cfg["unknown_student"]:
         g.add_to_playlist(g.playlist_for(f"Занятия — {student}"), vid)
 
     return {"status": "done", "student": student, "date": date, "notes": n_url,
             "transcript": t_url, "topics": [t["title"] for t in a["topics"]],
             "duration": hms(duration)}
+
+
+def run_one(state: dict, key: str, cfg: dict, fn) -> None:
+    rec = state.get(key, {})
+    attempts = rec.get("attempts", 0) + 1
+    try:
+        result = fn()
+    except Exception as e:  # noqa: BLE001
+        log.error("%s: ошибка: %s\n%s", key, e, traceback.format_exc())
+        result = {"status": "failed" if attempts >= cfg["max_attempts"] else "error",
+                  "reason": str(e)[:500]}
+    # Ожидание обработки YouTube — не ошибка, попытку не считаем
+    result["attempts"] = rec.get("attempts", 0) if result["status"] == "wait" else attempts
+    result["checked"] = dt.datetime.now().isoformat(timespec="seconds")
+    state[key] = result
+    save_state(state)
+    log.info("%s: %s %s", key, result["status"], result.get("reason") or result.get("notes", ""))
 
 
 def cmd_run(cfg: dict) -> None:
@@ -567,27 +673,34 @@ def cmd_run(cfg: dict) -> None:
     state = load_state()
     since = parse_time(cfg["start_from"])
     model_holder: dict = {}
-    for b in sorted(g.completed_broadcasts(), key=lambda x: x["snippet"].get("actualStartTime", "")):
+    recordings = [r for r in local_recordings(cfg) if r[1] >= since]
+    broadcasts = sorted(g.completed_broadcasts(), key=lambda x: x["snippet"].get("actualStartTime", ""))
+    for b in broadcasts:
         vid = b["id"]
         st = b["snippet"].get("actualStartTime")
         if not st or parse_time(st) < since:
             continue
-        rec = state.get(vid, {})
-        if rec.get("status") in ("done", "failed"):
+        if state.get(vid, {}).get("status") in ("done", "failed"):
+            # обработано (например, по YouTube до того, как запись OBS появилась) — запись не нужна
+            if state[vid]["status"] == "done":
+                local = matching_recording(parse_time(st), recordings)
+                if local and is_finished(local[2]):
+                    remove_recording(local[0], cfg)
             continue
-        attempts = rec.get("attempts", 0) + 1
-        try:
-            result = process(g, b, cfg, model_holder)
-        except Exception as e:  # noqa: BLE001
-            log.error("%s: ошибка: %s\n%s", vid, e, traceback.format_exc())
-            result = {"status": "failed" if attempts >= cfg["max_attempts"] else "error",
-                      "reason": str(e)[:500]}
-        # Ожидание обработки YouTube — не ошибка, попытку не считаем
-        result["attempts"] = rec.get("attempts", 0) if result["status"] == "wait" else attempts
-        result["checked"] = dt.datetime.now().isoformat(timespec="seconds")
-        state[vid] = result
-        save_state(state)
-        log.info("%s: %s %s", vid, result["status"], result.get("reason") or result.get("notes", ""))
+        run_one(state, vid, cfg, lambda: process(g, b, cfg, model_holder, recordings))
+
+    # Записи OBS без трансляции на YouTube: YouTube ничего не записал — делаем конспект сами
+    starts = [parse_time(b["snippet"]["actualStartTime"]) for b in broadcasts
+              if b["snippet"].get("actualStartTime")]
+    for path, start, end in recordings:
+        key = f"local:{path.name}"
+        if not path.exists() or state.get(key, {}).get("status") in ("done", "failed"):
+            continue
+        if any(abs(s - start) <= dt.timedelta(minutes=5) for s in starts):
+            continue  # у записи есть трансляция — она обработана выше
+        if not is_finished(end, cfg["orphan_recording_minutes"]):
+            continue  # YouTube мог ещё не закрыть трансляцию — подождём
+        run_one(state, key, cfg, lambda: process_local(g, path, start, end, cfg, model_holder))
 
 
 def cmd_status(cfg: dict) -> None:
