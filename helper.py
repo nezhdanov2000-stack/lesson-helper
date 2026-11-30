@@ -32,6 +32,8 @@ GEMINI_KEY_FILE = BASE / "gemini_key.txt"
 STATE_FILE = BASE / "state.json"
 LOCK_FILE = BASE / ".lock"
 LOG_FILE = BASE / "helper.log"
+# Готовые расшифровки ждут здесь, пока Gemini недоступен, чтобы не нагружать видеокарту повторно
+CACHE_DIR = BASE / "cache"
 
 # Google не разрешает запрашивать YouTube и Диск в одном окне входа,
 # поэтому доступов два, у каждого свой файл-токен.
@@ -546,6 +548,25 @@ def transcribe_file(audio: Path, model_holder: dict):
     return tr.transcribe_segments(model_holder["model"], audio, verbose=False, language=None)
 
 
+def cached_transcript(key: str):
+    f = CACHE_DIR / f"{re.sub(r'[^\w.-]', '_', key)}.json"
+    if f.exists():
+        d = json.loads(f.read_text(encoding="utf-8"))
+        log.info("%s: беру готовую расшифровку (видеокарта не нужна)", key)
+        return [tuple(x) for x in d["segs"]], d["duration"]
+    return None
+
+
+def save_transcript(key: str, segs, duration: float) -> None:
+    CACHE_DIR.mkdir(exist_ok=True)
+    f = CACHE_DIR / f"{re.sub(r'[^\w.-]', '_', key)}.json"
+    f.write_text(json.dumps({"segs": segs, "duration": duration}, ensure_ascii=False), encoding="utf-8")
+
+
+def drop_transcript(key: str) -> None:
+    (CACHE_DIR / f"{re.sub(r'[^\w.-]', '_', key)}.json").unlink(missing_ok=True)
+
+
 def process(g: Google, b: dict, cfg: dict, model_holder: dict, recordings) -> dict:
     """Завершённая трансляция YouTube. Звук — из локальной записи OBS, если она есть,
     иначе скачивается с YouTube во временную папку."""
@@ -563,7 +584,10 @@ def process(g: Google, b: dict, cfg: dict, model_holder: dict, recordings) -> di
     if upload in ("failed", "rejected", "deleted") and not local:
         return {"status": "failed", "reason": f"YouTube не сохранил запись ({upload})"}
 
-    if local:
+    cached = cached_transcript(vid)
+    if cached:
+        segs, duration = cached
+    elif local:
         if not is_finished(local[2]):
             return {"status": "wait", "reason": "OBS ещё дописывает запись"}
         log.info("%s: беру звук из локальной записи %s", vid, local[0].name)
@@ -581,10 +605,14 @@ def process(g: Google, b: dict, cfg: dict, model_holder: dict, recordings) -> di
         if upload != "processed" and expected > 120 and duration < 0.9 * expected:
             return {"status": "wait",
                     "reason": f"YouTube отдал неполную запись ({hms(duration)} из {hms(expected)})"}
+    if not cached:
+        save_transcript(vid, segs, duration)
     ok_video = video if upload not in ("failed", "rejected", "deleted") else None
     result = finish(g, cfg, start, end, segs, duration, ok_video)
-    if result["status"] == "done" and local:
-        remove_recording(local[0], cfg)
+    if result["status"] == "done":
+        drop_transcript(vid)
+        if local:
+            remove_recording(local[0], cfg)
     return result
 
 
@@ -592,12 +620,17 @@ def process_local(g: Google, path: Path, start: dt.datetime, end: dt.datetime,
                   cfg: dict, model_holder: dict) -> dict:
     """Запись OBS, для которой на YouTube нет трансляции (YouTube ничего не записал)."""
     log.info("%s: трансляции на YouTube нет — делаю конспект из локальной записи", path.name)
-    segs, duration = transcribe_file(path, model_holder)
+    key = f"local:{path.name}"
+    cached = cached_transcript(key)
+    segs, duration = cached or transcribe_file(path, model_holder)
+    if not cached:
+        save_transcript(key, segs, duration)
     result = finish(g, cfg, start, start + dt.timedelta(seconds=duration) if duration else end,
                     segs, duration, None)
     if result["status"] == "done":
         notify("Помощник занятий",
                f"YouTube не записал занятие {start:%d.%m %H:%M}, конспект сделан из записи на компьютере")
+        drop_transcript(key)
         remove_recording(path, cfg)
     return result
 

@@ -9,3 +9,4 @@ helper.log
 .lock
 __pycache__/
 *.pyc
+cache/
