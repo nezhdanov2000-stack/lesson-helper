@@ -9,6 +9,8 @@
   helper.sh prepare  — только подготовить следующую трансляцию (таймер каждые 2 минуты)
   helper.sh migrate-folders [--dry-run] — один раз: разложить старые документы по папкам уроков
                                           <Ученик>/Занятия/<дата> и собрать «Статистику ученика»
+  helper.sh migrate-ids [--dry-run]     — один раз: названия «Имя (S-xxx)» по листу Students
+                                          и уже обработанные уроки в журнал Log
 """
 from __future__ import annotations
 
@@ -35,6 +37,8 @@ STATS_DOC = "Статистика ученика"
 OLD_SUBFOLDERS = ("Конспекты", "Расшифровки")   # прежняя структура, переносится migrate-folders
 FOLDER_MIME = "application/vnd.google-apps.folder"
 DOC_MIME = "application/vnd.google-apps.document"
+# «Daniil (S-003)» → S-003
+ID_RE = re.compile(r"\s*\((S-\d+)\)\s*$")
 # «2026-12-05 17-08 Daniil — конспект» → дата, время начала, вид
 DOC_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}) (\d{2}-\d{2}) .+ — (конспект|расшифровка)$")
 CLIENT_SECRET = BASE / "client_secret.json"
@@ -56,7 +60,9 @@ ACCESS = {
     "workspace": {
         "title": "Календарь и Диск",
         "scopes": ["https://www.googleapis.com/auth/calendar.readonly",   # только чтение расписания
-                   "https://www.googleapis.com/auth/drive.file"],         # только файлы, созданные помощником
+                   "https://www.googleapis.com/auth/drive.file",          # только файлы, созданные помощником
+                   # таблицы Students / Open Questions созданы не помощником — нужен доступ к таблицам
+                   "https://www.googleapis.com/auth/spreadsheets"],
         "token": BASE / "token_workspace.json",
     },
 }
@@ -75,6 +81,10 @@ DEFAULT_CONFIG = {
     "drive_root_folder": "Занятия",
     "stats_sheet_name": "Статистика тем",
     "unknown_student": "Без ученика",
+    # Таблица учеников Daily Tracker (лист Students + журнал Log) и таблица Open Questions.
+    # Пусто — ученики берутся просто по имени из календаря, как раньше.
+    "students_sheet_id": "",
+    "open_questions_sheet_id": "",
     "rename_on_youtube": True,
     "add_to_playlist": True,
     "gemini_model": "gemini-3.8-flash",
@@ -211,6 +221,9 @@ def google_creds(kind: str, interactive: bool = False):
     token: Path = acc["token"]
     creds = None
     if token.exists() and not interactive:
+        granted = set(json.loads(token.read_text(encoding="utf-8")).get("scopes") or [])
+        if granted and not set(acc["scopes"]) <= granted:
+            raise NeedLogin(f"Для «{acc['title']}» нужен новый доступ (добавлены таблицы)")
         creds = Credentials.from_authorized_user_file(str(token), acc["scopes"])
         if creds.valid:
             return creds
@@ -491,6 +504,52 @@ class Google:
                 out.append((str(date), str(row[1]), m.group(1) if m else None))
         return out
 
+    def rename_tab(self, ssid: str, old: str, new: str) -> None:
+        """Переименовать вкладку и подпись в «Сводке» (формулы Таблицы поправят сами)."""
+        meta = self.sheets.spreadsheets().get(spreadsheetId=ssid).execute()
+        tab = next(x for x in meta["sheets"] if x["properties"]["title"] == old)
+        self.sheets.spreadsheets().batchUpdate(spreadsheetId=ssid, body={"requests": [
+            {"updateSheetProperties": {"properties": {"sheetId": tab["properties"]["sheetId"],
+                                                      "title": new}, "fields": "title"}}]}).execute()
+        col = self.sheets.spreadsheets().values().get(
+            spreadsheetId=ssid, range="'Сводка'!A:A").execute().get("values", [])
+        for i, row in enumerate(col, 1):
+            if row and row[0] == old:
+                self.sheets.spreadsheets().values().update(
+                    spreadsheetId=ssid, range=f"'Сводка'!A{i}", valueInputOption="RAW",
+                    body={"values": [[new]]}).execute()
+
+    def playlists(self) -> list[dict]:
+        out, req = [], self.yt.playlists().list(part="snippet", mine=True, maxResults=50)
+        while req is not None:
+            res = req.execute()
+            out += res.get("items", [])
+            req = self.yt.playlists().list_next(req, res)
+        return out
+
+    def rename_playlist(self, pl: dict, title: str) -> None:
+        sn = {"title": title, "description": pl["snippet"].get("description", "")}
+        if pl["snippet"].get("defaultLanguage"):
+            sn["defaultLanguage"] = pl["snippet"]["defaultLanguage"]
+        self.yt.playlists().update(part="snippet", body={"id": pl["id"], "snippet": sn}).execute()
+
+    def table(self, ssid: str, sheet: str) -> tuple[list[str], list[list]]:
+        """Заголовки и строки листа (значения как видны в таблице)."""
+        values = self.sheets.spreadsheets().values().get(
+            spreadsheetId=ssid, range=f"'{sheet}'").execute().get("values", [])
+        return (values[0], values[1:]) if values else ([], [])
+
+    def append_by_header(self, ssid: str, sheet: str, record: dict) -> None:
+        """Добавить строку, раскладывая значения по названиям столбцов; прочие ячейки не трогать."""
+        header, _ = self.table(ssid, sheet)
+        missing = [k for k in record if k not in header]
+        if missing:
+            raise RuntimeError(f"в листе «{sheet}» нет столбцов: {', '.join(missing)}")
+        row = [record.get(h) for h in header]          # None — ячейка не заполняется
+        self.sheets.spreadsheets().values().append(
+            spreadsheetId=ssid, range=f"'{sheet}'!A1", valueInputOption="USER_ENTERED",
+            insertDataOption="INSERT_ROWS", body={"values": [row]}).execute()
+
     def append_topics(self, sid: str, student: str, rows: list[list]) -> None:
         tab = "'" + student.replace("'", "''") + "'"
         self.sheets.spreadsheets().values().append(
@@ -699,6 +758,110 @@ def process_local(g: Google, path: Path, start: dt.datetime, end: dt.datetime,
     return result
 
 
+# ---------------------------------------------------------------- ученики (Daily Tracker)
+def student_label(name: str, sid: str | None) -> str:
+    """Название папки / плейлиста / вкладки: «Daniil (S-003)»."""
+    return f"{name} ({sid})" if sid else name
+
+
+def base_name(title: str) -> str:
+    return ID_RE.sub("", title).strip()
+
+
+def title_id(title: str) -> str | None:
+    m = ID_RE.search(title)
+    return m.group(1) if m else None
+
+
+def students_list(g: Google, cfg: dict) -> list[tuple[str, str]]:
+    """(Student ID, имя) из листа Students — источник правды об учениках."""
+    header, rows = g.table(cfg["students_sheet_id"], "Students")
+    i, n = header.index("Student ID"), header.index("Student")
+    return [(r[i].strip(), r[n].strip()) for r in rows
+            if len(r) > max(i, n) and r[i].strip() and r[n].strip()]
+
+
+def find_student(students: list[tuple[str, str]], name: str) -> list[tuple[str, str]]:
+    return [s for s in students if s[1].casefold() == name.strip().casefold()]
+
+
+def ask_question(g: Google, cfg: dict, question: str) -> bool:
+    """Строка в Open Questions (лист Questions); повторно тот же вопрос не добавляется."""
+    ssid = cfg["open_questions_sheet_id"]
+    header, rows = g.table(ssid, "Questions")
+    q = header.index("Question")
+    if any(len(r) > q and r[q] == question for r in rows):
+        return False
+    g.append_by_header(ssid, "Questions", {"Created": dt.date.today().isoformat(),
+                                           "Area": "lesson-helper", "Question": question,
+                                           "Status": "open"})
+    return True
+
+
+def folder_url(folder_id: str) -> str:
+    return f"https://drive.google.com/drive/folders/{folder_id}"
+
+
+def log_has(g: Google, cfg: dict, folder_id: str) -> bool:
+    _, rows = g.table(cfg["students_sheet_id"], "Log")
+    return any(folder_id in cell for r in rows for cell in r)
+
+
+def log_lesson(g: Google, cfg: dict, date: str, sid: str, minutes: int | None, lfolder: str) -> bool:
+    """Строка урока в журнал Log. Ключ от дублей — ссылка на папку урока."""
+    if log_has(g, cfg, lfolder):
+        return False
+    g.append_by_header(cfg["students_sheet_id"], "Log", {
+        "Date": date, "Student ID": sid, "Type": "lesson", "Duration (min)": minutes,
+        "Source": "lesson-helper", "Note": folder_url(lfolder)})
+    return True
+
+
+def student_folder(g: Google, root: str, name: str, sid: str | None) -> str:
+    """Папка ученика: ищется по Student ID («… (S-003)»), иначе по старому имени; название
+    приводится к «Имя (S-xxx)». Без ID — просто по имени, как раньше."""
+    if not sid:
+        return g.folder(name, root)
+    want = student_label(name, sid)
+    folders = g.children(root, FOLDER_MIME)
+    f = next((x for x in folders if title_id(x["name"]) == sid), None) or \
+        next((x for x in folders if x["name"].casefold() == name.casefold()), None)
+    if not f:
+        return g.folder(want, root)
+    if f["name"] != want:
+        g.drive.files().update(fileId=f["id"], body={"name": want}).execute()
+    return f["id"]
+
+
+def student_tab(g: Google, ssid: str, name: str, sid: str | None) -> str:
+    """Вкладка ученика в «Статистике тем» — так же: по ID, иначе по старому имени."""
+    want = student_label(name, sid)
+    if sid:
+        titles = [x["properties"]["title"] for x in
+                  g.sheets.spreadsheets().get(spreadsheetId=ssid).execute()["sheets"]]
+        old = next((t for t in titles if title_id(t) == sid), None) or \
+            next((t for t in titles if t.casefold() == name.casefold()), None)
+        if old and old != want:
+            g.rename_tab(ssid, old, want)
+    g.ensure_student_tab(ssid, want)
+    return want
+
+
+def student_playlist(g: Google, name: str, sid: str | None) -> str:
+    if not sid:
+        return g.playlist_for(f"Занятия — {name}")
+    want = student_label(name, sid)
+    pls = g.playlists()
+    pl = next((p for p in pls if title_id(p["snippet"]["title"]) == sid), None) or \
+        next((p for p in pls if p["snippet"]["title"].casefold()
+              in (f"занятия — {name}".casefold(), name.casefold())), None)
+    if not pl:
+        return g.playlist_for(want)
+    if pl["snippet"]["title"] != want:
+        g.rename_playlist(pl, want)
+    return pl["id"]
+
+
 def finish(g: Google, cfg: dict, start: dt.datetime, end: dt.datetime, segs, duration: float,
            video: dict | None) -> dict:
     """Ученик по календарю → Gemini → Google Диск → таблица → YouTube."""
@@ -711,7 +874,23 @@ def finish(g: Google, cfg: dict, start: dt.datetime, end: dt.datetime, segs, dur
     time_range = f"{lstart:%H:%M}–{lend:%H:%M}"
     ev = g.lesson_event(start, end, cfg)
     student = student_name(ev["summary"]) if ev else cfg["unknown_student"]
-    log.info("%s: %s %s → %s", vid or "локальная запись", date, time_range, student)
+    sid_ = None                       # Student ID из листа Students
+    bound = ev is not None            # урок привязан к ученику
+    if ev and cfg.get("students_sheet_id"):
+        found = find_student(students_list(g, cfg), student)
+        if len(found) == 1:
+            sid_, student = found[0]
+        else:
+            bound = False
+            why = ("нет в листе Students" if not found else
+                   "в листе Students несколько: " + ", ".join(i for i, _ in found))
+            if cfg.get("open_questions_sheet_id"):
+                ask_question(g, cfg, f"Урок {date} {time_range}: ученик «{student}» из календаря — "
+                                     f"{why}. К кому привязать урок?")
+            log.warning("%s: ученик «%s» — %s; урок не привязан, кладу в «%s»",
+                        date, student, why, cfg["unknown_student"])
+    label = student_label(student, sid_) if bound else cfg["unknown_student"]
+    log.info("%s: %s %s → %s", vid or "локальная запись", date, time_range, label)
     if not segs:
         return {"status": "done", "student": student, "reason": "в записи не найдено речи"}
     transcript = "\n".join(f"[{hms(s)}] {t}" for s, _, t in segs)
@@ -721,7 +900,7 @@ def finish(g: Google, cfg: dict, start: dt.datetime, end: dt.datetime, segs, dur
 
     # 2. Google Диск: папка ученика, расшифровка, конспект
     root = g.folder(cfg["drive_root_folder"], "root")
-    sfolder = g.folder(student, root)
+    sfolder = student_folder(g, root, student, sid_) if bound else g.folder(label, root)
     lfolder = lesson_folder(g, sfolder, date, f"{lstart:%H-%M}")
     t_url = g.html_doc(f"{date} {lstart:%H-%M} {student} — расшифровка",
                        transcript_html(segs, student, date, vid), lfolder)
@@ -730,26 +909,36 @@ def finish(g: Google, cfg: dict, start: dt.datetime, end: dt.datetime, segs, dur
 
     # 3. Таблица статистики тем
     sid = g.stats_sheet(cfg["stats_sheet_name"], root)
-    g.ensure_student_tab(sid, student)
+    tab = student_tab(g, sid, student, sid_) if bound else label
+    if not bound:
+        g.ensure_student_tab(sid, tab)
     moment = (lambda t: f'=HYPERLINK("{video_url(vid, hms_to_sec(t["start"]))}","{t["start"]}")') if vid \
         else (lambda t: t["start"])
     rows = [[date, t["title"], moment(t), f'=HYPERLINK("{n_url}","конспект")'] for t in a["topics"]] or \
            [[date, "(темы не выделены)", "", f'=HYPERLINK("{n_url}","конспект")']]
-    g.append_topics(sid, student, rows)
-    if student != cfg["unknown_student"]:
+    g.append_topics(sid, tab, rows)
+    if bound and student != cfg["unknown_student"]:
         try:
-            update_student_stats(g, student, sfolder, sid)
+            update_student_stats(g, student, sfolder, sid, tab)
         except Exception as e:  # noqa: BLE001 — урок уже сохранён, статистика соберётся в следующий раз
             log.warning("%s: не удалось обновить «%s»: %s", student, STATS_DOC, e)
+
+    # 3а. Журнал Log в таблице учеников (цену и баланс считают формулы таблицы)
+    if sid_:
+        try:
+            log_lesson(g, cfg, date, sid_, round(duration / 60), lfolder)
+        except Exception as e:  # noqa: BLE001 — допишется командой migrate-ids
+            log.warning("%s: не удалось записать урок в Log: %s", label, e)
 
     # 4. YouTube: название и плейлист ученика
     if video and cfg["rename_on_youtube"]:
         title = a.get("lesson_title") or (a["topics"][0]["title"] if a["topics"] else "занятие")
         g.rename_video(video, f"{date} {student} — {title}")
-    if video and cfg["add_to_playlist"] and student != cfg["unknown_student"]:
-        g.add_to_playlist(g.playlist_for(f"Занятия — {student}"), vid)
+    if video and cfg["add_to_playlist"] and bound and student != cfg["unknown_student"]:
+        g.add_to_playlist(student_playlist(g, student, sid_), vid)
 
-    return {"status": "done", "student": student, "date": date, "notes": n_url,
+    return {"status": "done", "student": student, "student_id": sid_, "bound": bound,
+            "date": date, "notes": n_url, "folder": folder_url(lfolder),
             "transcript": t_url, "topics": [t["title"] for t in a["topics"]],
             "duration": hms(duration)}
 
@@ -845,16 +1034,18 @@ def student_stats_html(student: str, lessons: list[dict], rows: list[tuple]) -> 
     return "<html><meta charset='utf-8'><body>" + "".join(parts) + "</body></html>"
 
 
-def collect_stats(g: Google, student: str, sid: str, lessons: list[dict]) -> tuple[str, int]:
-    """HTML «Статистики ученика» и число разных тем."""
+def collect_stats(g: Google, student: str, sid: str, lessons: list[dict],
+                  tab: str | None = None) -> tuple[str, int]:
+    """HTML «Статистики ученика» и число разных тем (tab — вкладка в «Статистике тем»)."""
     for l in lessons:
         l["notes"] = notes_section(g.export_text(l["notes_id"])) if l.get("notes_id") else ""
-    rows = g.read_topics(sid, student)
+    rows = g.read_topics(sid, tab or student)
     return student_stats_html(student, lessons, rows), len({t for _, t, _ in rows})
 
 
-def update_student_stats(g: Google, student: str, sfolder: str, sid: str) -> str:
-    stats_html, _ = collect_stats(g, student, sid, student_lessons(g, sfolder))
+def update_student_stats(g: Google, student: str, sfolder: str, sid: str,
+                         tab: str | None = None) -> str:
+    stats_html, n = collect_stats(g, student, sid, student_lessons(g, sfolder), tab)
     return g.upsert_html_doc(STATS_DOC, stats_html, sfolder)
 
 
@@ -930,6 +1121,112 @@ def cmd_migrate_folders(cfg: dict, dry_run: bool) -> None:
             print(f"  «{STATS_DOC}» собрана")
     print(f"\nИтого документов: {total}, папок в корзину: {trashed}" +
           (" (запусти без --dry-run, чтобы перенести)" if dry_run and (total or trashed) else ""))
+
+
+def cmd_migrate_ids(cfg: dict, dry_run: bool) -> None:
+    """Папки учеников, плейлисты и вкладки → «Имя (S-xxx)»; обработанные уроки → журнал Log.
+
+    Ничего не удаляет. Повторный запуск безопасен: уже переименованное и уже внесённое пропускается.
+    """
+    if not cfg.get("students_sheet_id"):
+        sys.exit("В config.json не задан students_sheet_id (таблица Students).")
+    g = Google()
+    students = students_list(g, cfg)
+    unknown = cfg["unknown_student"]
+    print(("Проверка (ничего не меняю)" if dry_run else "Изменения") +
+          f": в листе Students учеников — {len(students)}")
+
+    def resolve(title: str, what: str) -> tuple[str, str] | None:
+        """Ученик для объекта с таким названием или None (с объяснением)."""
+        sid = title_id(title)
+        if sid:
+            hit = [x for x in students if x[0] == sid]
+        else:
+            hit = find_student(students, base_name(title))
+        if len(hit) == 1:
+            return hit[0]
+        print(f"  ! {what} «{title}»: " + ("нет в Students" if not hit else
+              "в Students несколько: " + ", ".join(i for i, _ in hit)) + " — оставляю как есть")
+        return None
+
+    changes = 0
+    # 1. Папки на Диске
+    root = g.folder(cfg["drive_root_folder"], "root")
+    print(f"\nПапки в «{cfg['drive_root_folder']}»:")
+    bound: list[tuple[str, str, str]] = []                # (Student ID, имя, id папки)
+    for f in sorted(g.children(root, FOLDER_MIME), key=lambda x: x["name"]):
+        if f["name"] == unknown or not (st := resolve(f["name"], "папка")):
+            continue
+        want = student_label(st[1], st[0])
+        bound.append((st[0], st[1], f["id"]))
+        if f["name"] == want:
+            print(f"  {want} — уже так")
+            continue
+        print(f"  {f['name']}  →  {want}")
+        changes += 1
+        if not dry_run:
+            g.drive.files().update(fileId=f["id"], body={"name": want}).execute()
+
+    # 2. Вкладки «Статистики тем»
+    ssid = g.stats_sheet(cfg["stats_sheet_name"], root)
+    print(f"\nВкладки «{cfg['stats_sheet_name']}»:")
+    for t in [x["properties"]["title"] for x in
+              g.sheets.spreadsheets().get(spreadsheetId=ssid).execute()["sheets"]]:
+        if t in ("Сводка", unknown) or not (st := resolve(t, "вкладка")):
+            continue
+        want = student_label(st[1], st[0])
+        if t == want:
+            print(f"  {want} — уже так")
+            continue
+        print(f"  {t}  →  {want}   (и подпись в «Сводке»)")
+        changes += 1
+        if not dry_run:
+            g.rename_tab(ssid, t, want)
+
+    # 3. Плейлисты YouTube
+    print("\nПлейлисты YouTube:")
+    for pl in g.playlists():
+        t = pl["snippet"]["title"]
+        if not (title_id(t) or t.startswith("Занятия — ")):
+            continue                                          # чужие плейлисты не трогаем
+        name = t.removeprefix("Занятия — ")
+        if name == unknown or not (st := resolve(name, "плейлист")):
+            continue
+        want = student_label(st[1], st[0])
+        if t == want:
+            print(f"  {want} — уже так")
+            continue
+        print(f"  {t}  →  {want}")
+        changes += 1
+        if not dry_run:
+            g.rename_playlist(pl, want)
+
+    # 4. Журнал Log: уже обработанные уроки
+    durations = {}
+    for rec in load_state().values():
+        m = re.search(r"/document/d/([\w-]+)", rec.get("notes") or "")
+        if m and rec.get("duration"):
+            hh, mm, ss = map(int, rec["duration"].split(":"))
+            durations[m.group(1)] = round((hh * 3600 + mm * 60 + ss) / 60)
+    _, log_rows = g.table(cfg["students_sheet_id"], "Log")
+    logged = " ".join(c for r in log_rows for c in r)
+    print("\nЖурнал Log (таблица Students):")
+    added = 0
+    lessons = sorted(((l, sid, name) for sid, name, fid in bound for l in student_lessons(g, fid)),
+                     key=lambda x: (x[0]["date"], x[0]["hhmm"]))   # в журнал — по порядку дат
+    for l, sid, name in lessons:
+            if l["folder_id"] in logged:
+                print(f"  {l['date']} {sid} {name} — уже в журнале")
+                continue
+            minutes = durations.get(l.get("notes_id"))
+            print(f"  + {l['date']} | {sid} | lesson | "
+                  f"{minutes if minutes is not None else '? (длительность неизвестна)'} мин | "
+                  f"{folder_url(l['folder_id'])}")
+            added += 1
+            if not dry_run:
+                log_lesson(g, cfg, l["date"], sid, minutes, l["folder_id"])
+    print(f"\nИтого: переименований {changes}, строк в Log {added}" +
+          (" (запусти без --dry-run, чтобы применить)" if dry_run and (changes or added) else ""))
 
 
 def run_one(state: dict, key: str, cfg: dict, fn) -> None:
@@ -1114,6 +1411,8 @@ def main() -> None:
         cmd_status(cfg)
     elif cmd == "run":
         cmd_run(cfg, force="--now" in sys.argv[2:])
+    elif cmd == "migrate-ids":
+        cmd_migrate_ids(cfg, dry_run="--dry-run" in sys.argv[2:])
     elif cmd == "migrate-folders":
         cmd_migrate_folders(cfg, dry_run="--dry-run" in sys.argv[2:])
     elif cmd == "prepare":

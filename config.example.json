@@ -21,5 +21,7 @@
   "delete_local_after_processing": true,
   "orphan_recording_minutes": 20,
   "process_hours": "",
-  "max_wait_hours": 24
+  "max_wait_hours": 24,
+  "students_sheet_id": "",
+  "open_questions_sheet_id": ""
 }
