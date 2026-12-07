@@ -7,6 +7,8 @@
   helper.sh run      — обработать новые завершённые трансляции (запускается по таймеру)
   helper.sh run --now — то же, не дожидаясь ночного окна (process_hours)
   helper.sh prepare  — только подготовить следующую трансляцию (таймер каждые 2 минуты)
+  helper.sh migrate-folders [--dry-run] — один раз: разложить старые документы по подпапкам
+                                          «Конспекты» / «Расшифровки»
 """
 from __future__ import annotations
 
@@ -27,6 +29,8 @@ BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE))
 
 CONFIG_FILE = BASE / "config.json"
+# Подпапки внутри папки ученика на Диске: окончание названия документа → подпапка
+SUBFOLDERS = {"конспект": "Конспекты", "расшифровка": "Расшифровки"}
 CLIENT_SECRET = BASE / "client_secret.json"
 GEMINI_KEY_FILE = BASE / "gemini_key.txt"
 STATE_FILE = BASE / "state.json"
@@ -659,9 +663,11 @@ def finish(g: Google, cfg: dict, start: dt.datetime, end: dt.datetime, segs, dur
     root = g.folder(cfg["drive_root_folder"])
     sfolder = g.folder(student, root)
     t_url = g.html_doc(f"{date} {lstart:%H-%M} {student} — расшифровка",
-                       transcript_html(segs, student, date, vid), sfolder)
+                       transcript_html(segs, student, date, vid),
+                       g.folder(SUBFOLDERS["расшифровка"], sfolder))
     n_url = g.html_doc(f"{date} {lstart:%H-%M} {student} — конспект",
-                       notes_html(a, student, date, time_range, vid, t_url), sfolder)
+                       notes_html(a, student, date, time_range, vid, t_url),
+                       g.folder(SUBFOLDERS["конспект"], sfolder))
 
     # 3. Таблица статистики тем
     sid = g.stats_sheet(cfg["stats_sheet_name"], root)
@@ -682,6 +688,54 @@ def finish(g: Google, cfg: dict, start: dt.datetime, end: dt.datetime, segs, dur
     return {"status": "done", "student": student, "date": date, "notes": n_url,
             "transcript": t_url, "topics": [t["title"] for t in a["topics"]],
             "duration": hms(duration)}
+
+
+def cmd_migrate_folders(cfg: dict, dry_run: bool) -> None:
+    """Разложить уже созданные документы по подпапкам «Конспекты» / «Расшифровки».
+
+    Ничего не удаляет: файл только меняет папку (id и ссылки остаются прежними).
+    """
+    g = Google()
+    folder_mime = "application/vnd.google-apps.folder"
+    doc_mime = "application/vnd.google-apps.document"
+
+    def children(parent: str, mime: str) -> list[dict]:
+        out, token = [], None
+        while True:
+            r = g.drive.files().list(
+                q=f"'{parent}' in parents and mimeType = '{mime}' and trashed = false",
+                spaces="drive", fields="nextPageToken, files(id, name)",
+                pageSize=1000, pageToken=token).execute()
+            out += r["files"]
+            token = r.get("nextPageToken")
+            if not token:
+                return out
+
+    root = g.folder(cfg["drive_root_folder"])
+    print(("Проверка (ничего не меняю)" if dry_run else "Перенос") +
+          f" в папке «{cfg['drive_root_folder']}»")
+    total = 0
+    for student in sorted(children(root, folder_mime), key=lambda f: f["name"]):
+        moves = []
+        for doc in sorted(children(student["id"], doc_mime), key=lambda f: f["name"]):
+            kind = next((k for k in SUBFOLDERS if doc["name"].endswith(f" — {k}")), None)
+            if kind:
+                moves.append((doc, SUBFOLDERS[kind]))
+        if not moves:
+            continue
+        print(f"\n{student['name']}:")
+        targets: dict[str, str] = {}
+        for doc, sub in moves:
+            print(f"  {doc['name']}  →  {student['name']}/{sub}")
+            if dry_run:
+                continue
+            if sub not in targets:
+                targets[sub] = g.folder(sub, student["id"])
+            g.drive.files().update(fileId=doc["id"], addParents=targets[sub],
+                                   removeParents=student["id"], fields="id").execute()
+        total += len(moves)
+    print(f"\nИтого документов: {total}" +
+          (" (запусти без --dry-run, чтобы перенести)" if dry_run and total else ""))
 
 
 def run_one(state: dict, key: str, cfg: dict, fn) -> None:
@@ -866,6 +920,8 @@ def main() -> None:
         cmd_status(cfg)
     elif cmd == "run":
         cmd_run(cfg, force="--now" in sys.argv[2:])
+    elif cmd == "migrate-folders":
+        cmd_migrate_folders(cfg, dry_run="--dry-run" in sys.argv[2:])
     elif cmd == "prepare":
         # Лёгкая проверка (таймер каждые 2 минуты): следующая трансляция должна быть готова,
         # даже если занятия идут одно за другим.
