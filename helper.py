@@ -7,8 +7,8 @@
   helper.sh run      — обработать новые завершённые трансляции (запускается по таймеру)
   helper.sh run --now — то же, не дожидаясь ночного окна (process_hours)
   helper.sh prepare  — только подготовить следующую трансляцию (таймер каждые 2 минуты)
-  helper.sh migrate-folders [--dry-run] — один раз: разложить старые документы по подпапкам
-                                          «Конспекты» / «Расшифровки»
+  helper.sh migrate-folders [--dry-run] — один раз: разложить старые документы по папкам уроков
+                                          <Ученик>/Занятия/<дата> и собрать «Статистику ученика»
 """
 from __future__ import annotations
 
@@ -29,8 +29,14 @@ BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE))
 
 CONFIG_FILE = BASE / "config.json"
-# Подпапки внутри папки ученика на Диске: окончание названия документа → подпапка
-SUBFOLDERS = {"конспект": "Конспекты", "расшифровка": "Расшифровки"}
+# Структура на Диске: Занятия/<Ученик>/{Статистика ученика, Занятия/<дата урока>/{конспект, расшифровка}}
+LESSONS_FOLDER = "Занятия"
+STATS_DOC = "Статистика ученика"
+OLD_SUBFOLDERS = ("Конспекты", "Расшифровки")   # прежняя структура, переносится migrate-folders
+FOLDER_MIME = "application/vnd.google-apps.folder"
+DOC_MIME = "application/vnd.google-apps.document"
+# «2026-12-05 17-08 Daniil — конспект» → дата, время начала, вид
+DOC_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}) (\d{2}-\d{2}) .+ — (конспект|расшифровка)$")
 CLIENT_SECRET = BASE / "client_secret.json"
 GEMINI_KEY_FILE = BASE / "gemini_key.txt"
 STATE_FILE = BASE / "state.json"
@@ -363,7 +369,7 @@ class Google:
         return best
 
     # ---- Диск
-    def folder(self, name: str, parent: str | None = None) -> str:
+    def folder(self, name: str, parent: str | None = None, create: bool = True) -> str | None:
         q = (f"name = '{name.replace(chr(39), chr(92) + chr(39))}' and "
              "mimeType = 'application/vnd.google-apps.folder' and trashed = false")
         if parent:
@@ -371,6 +377,8 @@ class Google:
         found = self.drive.files().list(q=q, spaces="drive", fields="files(id)").execute()["files"]
         if found:
             return found[0]["id"]
+        if not create:
+            return None
         body = {"name": name, "mimeType": "application/vnd.google-apps.folder"}
         if parent:
             body["parents"] = [parent]
@@ -385,6 +393,38 @@ class Google:
             media_body=media, fields="id",
         ).execute()
         return f"https://docs.google.com/document/d/{f['id']}"
+
+    def children(self, parent: str, mime: str | None = None) -> list[dict]:
+        q = f"'{parent}' in parents and trashed = false" + (f" and mimeType = '{mime}'" if mime else "")
+        out, token = [], None
+        while True:
+            r = self.drive.files().list(q=q, spaces="drive", pageSize=1000, pageToken=token,
+                                        fields="nextPageToken, files(id, name, mimeType)").execute()
+            out += r["files"]
+            token = r.get("nextPageToken")
+            if not token:
+                return out
+
+    def move(self, file_id: str, new_parent: str, old_parent: str) -> None:
+        """Сменить папку файла. id не меняется — все ссылки на файл продолжают работать."""
+        self.drive.files().update(fileId=file_id, addParents=new_parent,
+                                  removeParents=old_parent, fields="id").execute()
+
+    def export_text(self, file_id: str) -> str:
+        data = self.drive.files().export(fileId=file_id, mimeType="text/plain").execute()
+        return data.decode("utf-8-sig") if isinstance(data, bytes) else data
+
+    def upsert_html_doc(self, name: str, html_text: str, parent: str) -> str:
+        """Документ с таким названием в папке: перезаписать содержимое (id тот же) или создать."""
+        from googleapiclient.http import MediaIoBaseUpload
+        media = MediaIoBaseUpload(io.BytesIO(html_text.encode("utf-8")), mimetype="text/html")
+        found = [f for f in self.children(parent, DOC_MIME) if f["name"] == name]
+        if found:
+            self.drive.files().update(fileId=found[0]["id"], media_body=media).execute()
+            return found[0]["id"]
+        return self.drive.files().create(
+            body={"name": name, "parents": [parent], "mimeType": DOC_MIME},
+            media_body=media, fields="id").execute()["id"]
 
     # ---- Таблица статистики
     def stats_sheet(self, name: str, parent: str) -> str:
@@ -430,6 +470,26 @@ class Google:
                 f"=COUNTA({tab}!B2:B)",
             ]]},
         ).execute()
+
+    def read_topics(self, sid: str, student: str) -> list[tuple[str, str, str | None]]:
+        """Строки вкладки ученика: (дата, тема, id конспекта из ссылки)."""
+        meta = self.sheets.spreadsheets().get(spreadsheetId=sid).execute()
+        if not any(s["properties"]["title"] == student for s in meta["sheets"]):
+            return []
+        tab = "'" + student.replace("'", "''") + "'"
+        values = self.sheets.spreadsheets().values().get(
+            spreadsheetId=sid, range=f"{tab}!A2:D", valueRenderOption="FORMULA",
+            dateTimeRenderOption="SERIAL_NUMBER").execute().get("values", [])
+        out = []
+        for row in values:
+            row = row + [""] * (4 - len(row))
+            date = row[0]
+            if isinstance(date, (int, float)):       # дата в таблице хранится числом
+                date = (dt.date(1899, 12, 30) + dt.timedelta(days=int(date))).isoformat()
+            m = re.search(r"/document/d/([\w-]+)", str(row[3]))
+            if row[1]:
+                out.append((str(date), str(row[1]), m.group(1) if m else None))
+        return out
 
     def append_topics(self, sid: str, student: str, rows: list[list]) -> None:
         tab = "'" + student.replace("'", "''") + "'"
@@ -660,14 +720,13 @@ def finish(g: Google, cfg: dict, start: dt.datetime, end: dt.datetime, segs, dur
     a = analyze(transcript, student, date, cfg)
 
     # 2. Google Диск: папка ученика, расшифровка, конспект
-    root = g.folder(cfg["drive_root_folder"])
+    root = g.folder(cfg["drive_root_folder"], "root")
     sfolder = g.folder(student, root)
+    lfolder = lesson_folder(g, sfolder, date, f"{lstart:%H-%M}")
     t_url = g.html_doc(f"{date} {lstart:%H-%M} {student} — расшифровка",
-                       transcript_html(segs, student, date, vid),
-                       g.folder(SUBFOLDERS["расшифровка"], sfolder))
+                       transcript_html(segs, student, date, vid), lfolder)
     n_url = g.html_doc(f"{date} {lstart:%H-%M} {student} — конспект",
-                       notes_html(a, student, date, time_range, vid, t_url),
-                       g.folder(SUBFOLDERS["конспект"], sfolder))
+                       notes_html(a, student, date, time_range, vid, t_url), lfolder)
 
     # 3. Таблица статистики тем
     sid = g.stats_sheet(cfg["stats_sheet_name"], root)
@@ -677,6 +736,11 @@ def finish(g: Google, cfg: dict, start: dt.datetime, end: dt.datetime, segs, dur
     rows = [[date, t["title"], moment(t), f'=HYPERLINK("{n_url}","конспект")'] for t in a["topics"]] or \
            [[date, "(темы не выделены)", "", f'=HYPERLINK("{n_url}","конспект")']]
     g.append_topics(sid, student, rows)
+    if student != cfg["unknown_student"]:
+        try:
+            update_student_stats(g, student, sfolder, sid)
+        except Exception as e:  # noqa: BLE001 — урок уже сохранён, статистика соберётся в следующий раз
+            log.warning("%s: не удалось обновить «%s»: %s", student, STATS_DOC, e)
 
     # 4. YouTube: название и плейлист ученика
     if video and cfg["rename_on_youtube"]:
@@ -690,52 +754,182 @@ def finish(g: Google, cfg: dict, start: dt.datetime, end: dt.datetime, segs, dur
             "duration": hms(duration)}
 
 
-def cmd_migrate_folders(cfg: dict, dry_run: bool) -> None:
-    """Разложить уже созданные документы по подпапкам «Конспекты» / «Расшифровки».
+def lesson_folder_name(date: str, hhmm: str, taken: dict[str, set[str]]) -> str:
+    """Папка урока: «2026-12-05»; если эта папка уже занята другим уроком дня — «2026-12-05 17-08».
 
-    Ничего не удаляет: файл только меняет папку (id и ссылки остаются прежними).
+    taken: название папки → времена уроков, чьи документы в ней лежат.
+    """
+    return date if taken.get(date, set()) <= {hhmm} else f"{date} {hhmm}"
+
+
+def doc_times(g: Google, folder_id: str) -> set[str]:
+    return {m.group(2) for f in g.children(folder_id, DOC_MIME) if (m := DOC_RE.match(f["name"]))}
+
+
+def lesson_folder(g: Google, sfolder: str, date: str, hhmm: str) -> str:
+    lessons = g.folder(LESSONS_FOLDER, sfolder)
+    plain = g.folder(date, lessons, create=False)
+    taken = {date: doc_times(g, plain)} if plain else {}
+    return g.folder(lesson_folder_name(date, hhmm, taken), lessons)
+
+
+def student_lessons(g: Google, sfolder: str) -> list[dict]:
+    """Уроки ученика по папкам Занятия/<дата>: название, папка, конспект, расшифровка."""
+    lessons_root = g.folder(LESSONS_FOLDER, sfolder, create=False)
+    out = []
+    for f in g.children(lessons_root, FOLDER_MIME) if lessons_root else []:
+        lesson = {"name": f["name"], "folder_id": f["id"], "date": f["name"][:10], "hhmm": "",
+                  "notes_id": None, "transcript_id": None}
+        for d in g.children(f["id"], DOC_MIME):
+            if m := DOC_RE.match(d["name"]):
+                lesson["date"], lesson["hhmm"] = m.group(1), m.group(2)
+                lesson["notes_id" if m.group(3) == "конспект" else "transcript_id"] = d["id"]
+        out.append(lesson)
+    return sorted(out, key=lambda x: (x["date"], x["hhmm"]))
+
+
+def notes_section(text: str) -> str:
+    """Раздел «Заметки об ученике» из текста конспекта (что получалось и где были трудности)."""
+    i = text.find("Заметки об ученике")
+    return " ".join(text[i + len("Заметки об ученике"):].split()) if i >= 0 else ""
+
+
+def student_stats_html(student: str, lessons: list[dict], rows: list[tuple]) -> str:
+    e = html.escape
+    link = lambda l: (f'<a href="https://drive.google.com/drive/folders/{l["folder_id"]}">'
+                      f'{e(l["name"])}</a>' if l.get("folder_id") else e(l["name"]))
+    by_notes = {l["notes_id"]: l for l in lessons if l.get("notes_id")}
+    by_date = {}
+    for l in lessons:
+        by_date.setdefault(l["date"], l)
+    topics: dict[str, list] = {}               # тема → [(дата, урок)] в порядке прохождения
+    lesson_topics: dict[str, list[str]] = {}
+    for date, title, doc_id in rows:
+        lesson = by_notes.get(doc_id) or by_date.get(date)
+        topics.setdefault(title, []).append((date, lesson))
+        if lesson and title not in lesson_topics.setdefault(lesson["name"], []):
+            lesson_topics[lesson["name"]].append(title)
+
+    last = lessons[-1] if lessons else None
+    parts = [f"<h1>Статистика ученика: {e(student)}</h1>",
+             f"<p>Уроков: <b>{len(lessons)}</b><br>"
+             f"Последний урок: {link(last) if last else '—'}<br>"
+             f"Тем пройдено: {len(topics)}<br>"
+             f"Обновлено: {dt.datetime.now():%Y-%m-%d %H:%M}</p>"]
+
+    notes = [l for l in reversed(lessons) if l.get("notes")]
+    parts.append("<h2>Трудности и ошибки</h2>")
+    parts.append("<p><i>Из раздела «Заметки об ученике» в конспектах (анализ Gemini), "
+                 "сначала последние уроки.</i></p>")
+    parts.append("".join(f"<p><b>{link(l)}</b>: {e(l['notes'])}</p>" for l in notes)
+                 or "<p>Пока нет заметок.</p>")
+
+    parts.append("<h2>Пройденные темы</h2>")
+    if topics:
+        cells = "".join(
+            f"<tr><td>{e(t)}</td><td>{len(seen)}</td><td>"
+            + ", ".join(link(l) if l else e(d) for d, l in seen) + "</td></tr>"
+            for t, seen in topics.items())
+        parts.append("<table border='1' cellpadding='4'><tr><th>Тема</th><th>Раз</th>"
+                     f"<th>Уроки</th></tr>{cells}</table>")
+    else:
+        parts.append("<p>Пока нет тем.</p>")
+
+    parts.append("<h2>Уроки</h2><ul>")
+    for l in reversed(lessons):
+        note = (f' — <a href="https://docs.google.com/document/d/{l["notes_id"]}">конспект</a>'
+                if l.get("notes_id") else "")
+        ts = ", ".join(e(t) for t in lesson_topics.get(l["name"], []))
+        parts.append(f"<li>{link(l)}{note}{': ' + ts if ts else ''}</li>")
+    parts.append("</ul>")
+    return "<html><meta charset='utf-8'><body>" + "".join(parts) + "</body></html>"
+
+
+def collect_stats(g: Google, student: str, sid: str, lessons: list[dict]) -> tuple[str, int]:
+    """HTML «Статистики ученика» и число разных тем."""
+    for l in lessons:
+        l["notes"] = notes_section(g.export_text(l["notes_id"])) if l.get("notes_id") else ""
+    rows = g.read_topics(sid, student)
+    return student_stats_html(student, lessons, rows), len({t for _, t, _ in rows})
+
+
+def update_student_stats(g: Google, student: str, sfolder: str, sid: str) -> str:
+    stats_html, _ = collect_stats(g, student, sid, student_lessons(g, sfolder))
+    return g.upsert_html_doc(STATS_DOC, stats_html, sfolder)
+
+
+def cmd_migrate_folders(cfg: dict, dry_run: bool) -> None:
+    """Перенести конспекты и расшифровки в Занятия/<Ученик>/Занятия/<дата урока>/.
+
+    Документы только меняют папку (id и все ссылки прежние), ничего не удаляется.
+    Опустевшие «Конспекты» и «Расшифровки» отправляются в корзину Диска.
     """
     g = Google()
-    folder_mime = "application/vnd.google-apps.folder"
-    doc_mime = "application/vnd.google-apps.document"
-
-    def children(parent: str, mime: str) -> list[dict]:
-        out, token = [], None
-        while True:
-            r = g.drive.files().list(
-                q=f"'{parent}' in parents and mimeType = '{mime}' and trashed = false",
-                spaces="drive", fields="nextPageToken, files(id, name)",
-                pageSize=1000, pageToken=token).execute()
-            out += r["files"]
-            token = r.get("nextPageToken")
-            if not token:
-                return out
-
-    root = g.folder(cfg["drive_root_folder"])
+    root = g.folder(cfg["drive_root_folder"], "root")
+    sid = g.stats_sheet(cfg["stats_sheet_name"], root)
     print(("Проверка (ничего не меняю)" if dry_run else "Перенос") +
           f" в папке «{cfg['drive_root_folder']}»")
-    total = 0
-    for student in sorted(children(root, folder_mime), key=lambda f: f["name"]):
-        moves = []
-        for doc in sorted(children(student["id"], doc_mime), key=lambda f: f["name"]):
-            kind = next((k for k in SUBFOLDERS if doc["name"].endswith(f" — {k}")), None)
-            if kind:
-                moves.append((doc, SUBFOLDERS[kind]))
-        if not moves:
+    total = trashed = 0
+    for student in sorted(g.children(root, FOLDER_MIME), key=lambda f: f["name"]):
+        name, sfolder = student["name"], student["id"]
+        old = {f["name"]: f["id"] for f in g.children(sfolder, FOLDER_MIME)
+               if f["name"] in OLD_SUBFOLDERS}
+        docs, skipped = [], []
+        for where, fid in [("", sfolder)] + [(n + "/", i) for n, i in old.items()]:
+            for d in g.children(fid, DOC_MIME):
+                if m := DOC_RE.match(d["name"]):
+                    docs.append({**d, "parent": fid, "where": where,
+                                 "date": m.group(1), "hhmm": m.group(2), "kind": m.group(3)})
+                elif where:
+                    skipped.append(where + d["name"])
+        existing = student_lessons(g, sfolder)
+        taken = {l["name"]: doc_times(g, l["folder_id"]) for l in existing}
+        if not docs and not old and (name == cfg["unknown_student"] or not existing):
             continue
-        print(f"\n{student['name']}:")
-        targets: dict[str, str] = {}
-        for doc, sub in moves:
-            print(f"  {doc['name']}  →  {student['name']}/{sub}")
-            if dry_run:
-                continue
-            if sub not in targets:
-                targets[sub] = g.folder(sub, student["id"])
-            g.drive.files().update(fileId=doc["id"], addParents=targets[sub],
-                                   removeParents=student["id"], fields="id").execute()
-        total += len(moves)
-    print(f"\nИтого документов: {total}" +
-          (" (запусти без --dry-run, чтобы перенести)" if dry_run and total else ""))
+        print(f"\n{name}:")
+        lessons_root = None if dry_run else g.folder(LESSONS_FOLDER, sfolder)
+        planned: dict[tuple, dict] = {}
+        for d in sorted(docs, key=lambda x: (x["date"], x["hhmm"], x["kind"])):
+            key = (d["date"], d["hhmm"])
+            if key not in planned:
+                folder = lesson_folder_name(d["date"], d["hhmm"], taken)
+                taken.setdefault(folder, set()).add(d["hhmm"])
+                planned[key] = {"name": folder, "date": d["date"], "hhmm": d["hhmm"],
+                                "folder_id": None if dry_run else g.folder(folder, lessons_root),
+                                "notes_id": None, "transcript_id": None}
+            lesson = planned[key]
+            lesson["notes_id" if d["kind"] == "конспект" else "transcript_id"] = d["id"]
+            print(f"  {d['where']}{d['name']}  →  {LESSONS_FOLDER}/{lesson['name']}/")
+            if not dry_run:
+                g.move(d["id"], lesson["folder_id"], d["parent"])
+            total += 1
+        for path in skipped:
+            print(f"  ! {path} — не похож на конспект или расшифровку, оставляю на месте")
+        for sub, fid in old.items():
+            moved = {d["id"] for d in docs if d["parent"] == fid}
+            rest = [f for f in g.children(fid) if f["id"] not in moved] if dry_run else g.children(fid)
+            if rest:
+                print(f"  ! папка «{sub}» не пустая ({len(rest)} файл.), оставляю")
+            else:
+                print(f"  папка «{sub}» опустеет → в корзину Диска")
+                if not dry_run:
+                    g.drive.files().update(fileId=fid, body={"trashed": True}).execute()
+                trashed += 1
+        if name == cfg["unknown_student"]:
+            continue
+        if dry_run:
+            known = {l["name"] for l in existing}
+            lessons = sorted(existing + [l for l in planned.values() if l["name"] not in known],
+                             key=lambda x: (x["date"], x["hhmm"]))
+            _, n_topics = collect_stats(g, name, sid, lessons)
+            exists = any(f["name"] == STATS_DOC for f in g.children(sfolder, DOC_MIME))
+            print(f"  «{STATS_DOC}»: {'обновлю' if exists else 'создам'} — уроков {len(lessons)}, "
+                  f"тем {n_topics}, заметок о трудностях {sum(1 for l in lessons if l.get('notes'))}")
+        else:
+            update_student_stats(g, name, sfolder, sid)
+            print(f"  «{STATS_DOC}» собрана")
+    print(f"\nИтого документов: {total}, папок в корзину: {trashed}" +
+          (" (запусти без --dry-run, чтобы перенести)" if dry_run and (total or trashed) else ""))
 
 
 def run_one(state: dict, key: str, cfg: dict, fn) -> None:
@@ -857,7 +1051,7 @@ def cmd_check(cfg: dict) -> None:
             print(f"✓ YouTube: найдено завершённых трансляций — {len(g.completed_broadcasts(5))}")
             cal = g.cal.calendars().get(calendarId="primary").execute()
             print(f"✓ Календарь: {cal.get('timeZone')}")
-            root = g.folder(cfg["drive_root_folder"])
+            root = g.folder(cfg["drive_root_folder"], "root")
             print(f"✓ Диск: папка «{cfg['drive_root_folder']}» — https://drive.google.com/drive/folders/{root}")
         except Exception as e:  # noqa: BLE001
             ok = False
