@@ -1,4 +1,4 @@
-"""Помощник для занятий: YouTube (или запись OBS) → Календарь → расшифровка → Gemini → Google Диск.
+"""Помощник для занятий: YouTube (или запись OBS) → Календарь → расшифровка → Claude → Google Диск.
 
 Команды:
   helper.sh auth     — один раз: дать доступ к YouTube, Календарю и Диску
@@ -42,11 +42,12 @@ ID_RE = re.compile(r"\s*\((S-\d+)\)\s*$")
 # «2026-12-05 17-08 Daniil — конспект» → дата, время начала, вид
 DOC_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}) (\d{2}-\d{2}) .+ — (конспект|расшифровка)$")
 CLIENT_SECRET = BASE / "client_secret.json"
-GEMINI_KEY_FILE = BASE / "gemini_key.txt"
+# Токен подписки Claude (`claude setup-token`): с ним `claude -p` работает и из systemd
+CLAUDE_TOKEN_FILE = BASE / "claude_token.txt"
 STATE_FILE = BASE / "state.json"
 LOCK_FILE = BASE / ".lock"
 LOG_FILE = BASE / "helper.log"
-# Готовые расшифровки ждут здесь, пока Gemini недоступен, чтобы не нагружать видеокарту повторно
+# Готовые расшифровки ждут здесь, пока Claude недоступен, чтобы не нагружать видеокарту повторно
 CACHE_DIR = BASE / "cache"
 
 # Google не разрешает запрашивать YouTube и Диск в одном окне входа,
@@ -85,10 +86,15 @@ DEFAULT_CONFIG = {
     # Пусто — ученики берутся просто по имени из календаря, как раньше.
     "students_sheet_id": "",
     "open_questions_sheet_id": "",
+    "open_questions_tab": "Current Questions",
+    # Старые названия событий календаря → Student ID, например {"Ivan ⭐️": "S-009"}
+    "student_aliases": {},
     "rename_on_youtube": True,
     "add_to_playlist": True,
-    "gemini_model": "gemini-3.8-flash",
-    "gemini_fallback_models": ["gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash"],
+    # Конспект пишет Claude по подписке: `claude -p` (Claude Code), без API-ключа
+    "claude_bin": str(HOME / ".local" / "bin" / "claude"),
+    "claude_model": "sonnet",
+    "claude_timeout": 600,
     "max_attempts": 20,
     # Название ключа трансляции в YouTube Studio (пусто — ключ последней трансляции)
     "stream_key_name": "",
@@ -150,9 +156,18 @@ def hms_to_sec(text: str) -> int:
 
 
 def student_name(summary: str) -> str:
-    """'Аня ⭐️' → 'Аня', 'John 🇬🇧' → 'John'."""
-    name = re.sub(r"[^\w\s\-.']", " ", summary or "", flags=re.UNICODE)
-    return re.sub(r"\s+", " ", name).strip() or "Без имени"
+    """Имя из названия события как есть, вместе с эмодзи: 'Ivan ⚽️' и 'Ivan' — разные ученики."""
+    return re.sub(r"\s+", " ", (summary or "").replace("\ufe0f", "")).strip() or "Без имени"
+
+
+def plain_name(name: str) -> str:
+    """Имя без эмодзи и значков: 'Аня ⭐️' → 'Аня' (для запасного поиска и подписей)."""
+    return re.sub(r"\s+", " ", re.sub(r"[^\w\s\-.']", " ", name or "")).strip()
+
+
+def name_key(name: str) -> str:
+    """Для сравнения: без невидимого символа U+FE0F (⚽ и ⚽️ — одно и то же), пробелов и регистра."""
+    return re.sub(r"\s+", " ", (name or "").replace("\ufe0f", "")).strip().casefold()
 
 
 def video_url(video_id: str, t: int | None = None) -> str:
@@ -310,6 +325,17 @@ class Google:
             "status": {"privacyStatus": "unlisted"},
         }).execute()
         return p["id"]
+
+    def in_playlist(self, playlist_id: str, video_id: str) -> bool:
+        from googleapiclient.errors import HttpError
+        try:
+            res = self.yt.playlistItems().list(part="id", playlistId=playlist_id, videoId=video_id,
+                                               maxResults=1).execute()
+        except HttpError as e:
+            if e.resp.status == 404:
+                return False
+            raise
+        return bool(res.get("items"))
 
     def add_to_playlist(self, playlist_id: str, video_id: str) -> None:
         self.yt.playlistItems().insert(part="snippet", body={"snippet": {
@@ -558,31 +584,28 @@ class Google:
         ).execute()
 
 
-# ---------------------------------------------------------------- Gemini
-def analyze(transcript: str, student: str, date: str, cfg: dict) -> dict:
-    from google import genai
-    from google.genai import types
-    from pydantic import BaseModel
+# ---------------------------------------------------------------- Claude
+ANALYSIS_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "lesson_title": {"type": "string"},
+        "summary": {"type": "string"},
+        "topics": {"type": "array", "items": {
+            "type": "object",
+            "properties": {"title": {"type": "string"},
+                           "start": {"type": "string", "description": "чч:мм:сс"},
+                           "details": {"type": "string"}},
+            "required": ["title", "start", "details"]}},
+        "key_points": {"type": "array", "items": {"type": "string"}},
+        "homework": {"type": "array", "items": {"type": "string"}},
+        "review_questions": {"type": "array", "items": {"type": "string"}},
+        "student_notes": {"type": "string"},
+    },
+    "required": ["lesson_title", "summary", "topics", "key_points", "homework",
+                 "review_questions", "student_notes"],
+}
 
-    class Topic(BaseModel):
-        title: str
-        start: str          # чч:мм:сс
-        details: str
-
-    class Analysis(BaseModel):
-        lesson_title: str
-        summary: str
-        topics: list[Topic]
-        key_points: list[str]
-        homework: list[str]
-        review_questions: list[str]
-        student_notes: str
-
-    if not GEMINI_KEY_FILE.exists():
-        raise RuntimeError(f"Нет файла с ключом Gemini: {GEMINI_KEY_FILE}")
-    client = genai.Client(api_key=GEMINI_KEY_FILE.read_text().strip(),
-                          http_options=types.HttpOptions(timeout=180_000))
-    prompt = f"""Ты помощник репетитора. Ниже расшифровка занятия с учеником {student} от {date}.
+ANALYSIS_PROMPT = """Ты помощник репетитора. Пользователь пришлёт расшифровку занятия с учеником.
 Расшифровка сделана автоматически, в ней могут быть ошибки распознавания — исправляй по смыслу.
 Пиши ответ на русском языке, даже если занятие шло на другом языке.
 
@@ -595,30 +618,73 @@ def analyze(transcript: str, student: str, date: str, cfg: dict) -> dict:
 - key_points: ключевые определения, формулы, правила, выводы;
 - homework: домашнее задание, если оно прозвучало (иначе пустой список);
 - review_questions: 3–7 вопросов для повторения;
-- student_notes: что получалось у ученика и где были трудности (если это слышно), иначе пустая строка.
+- student_notes: что получалось у ученика и где были трудности (если это слышно), иначе пустая строка."""
 
-Расшифровка:
-{transcript}"""
-    import time as _time
-    models = [cfg["gemini_model"]] + [m for m in cfg.get("gemini_fallback_models", [])
-                                      if m != cfg["gemini_model"]]
-    last_err: Exception | None = None
-    for attempt in range(3):
-        for model in models:
-            try:
-                resp = client.models.generate_content(
-                    model=model, contents=prompt,
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json", response_schema=Analysis,
-                        temperature=0.2),
-                )
-                log.info("Gemini: модель %s", model)
-                return resp.parsed.model_dump() if resp.parsed else json.loads(resp.text)
-            except Exception as e:  # noqa: BLE001 — перегрузка/лимит: пробуем следующую модель
-                last_err = e
-                log.warning("Gemini %s: %s", model, str(e)[:200])
-        _time.sleep(30 * (attempt + 1))
-    raise RuntimeError(f"Gemini недоступен: {last_err}")
+
+def claude_bin(cfg: dict) -> str:
+    import shutil
+    b = cfg.get("claude_bin") or "claude"
+    return b if Path(b).exists() else (shutil.which("claude") or b)
+
+
+def claude_env() -> dict:
+    """Окружение для `claude -p`: токен подписки из claude_token.txt, без чужих ключей API."""
+    import os
+    env = {k: v for k, v in os.environ.items()
+           if not (k.startswith("CLAUDE") or k.startswith("ANTHROPIC"))}
+    if CLAUDE_TOKEN_FILE.exists():
+        env["CLAUDE_CODE_OAUTH_TOKEN"] = CLAUDE_TOKEN_FILE.read_text().strip()
+    return env
+
+
+def run_claude(system_prompt: str, text: str, cfg: dict, schema: dict | None = None,
+               timeout: int | None = None) -> dict | str:
+    """Один вызов `claude -p` без инструментов. Возвращает structured_output (или текст ответа)."""
+    import subprocess
+    cwd = HOME / ".cache" / "lesson-helper" / "claude-cwd"   # пустая папка: Claude не видит файлов
+    cwd.mkdir(parents=True, exist_ok=True)
+    cmd = [claude_bin(cfg), "-p", "--model", cfg["claude_model"],
+           "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+           "--tools", "", "--no-session-persistence", "--system-prompt", system_prompt]
+    if schema:
+        cmd += ["--json-schema", json.dumps(schema, ensure_ascii=False)]
+    payload = json.dumps({"type": "user", "message": {"role": "user",
+                          "content": [{"type": "text", "text": text}]}}, ensure_ascii=False) + "\n"
+    try:
+        proc = subprocess.run(cmd, input=payload.encode(), capture_output=True, cwd=cwd,
+                              env=claude_env(), timeout=timeout or cfg["claude_timeout"])
+    except FileNotFoundError:
+        raise RuntimeError(f"Не найден Claude Code: {cmd[0]}")
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"Claude не ответил за {timeout or cfg['claude_timeout']} с")
+    result = None
+    for line in proc.stdout.decode(errors="replace").splitlines():
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(ev, dict) and ev.get("type") == "result":
+            result = ev
+    if result is None:
+        raise RuntimeError(f"Claude завершился без ответа (код {proc.returncode}): "
+                           f"{proc.stderr.decode(errors='replace')[-300:]}")
+    if result.get("is_error"):
+        raise RuntimeError(f"Claude: {str(result.get('result'))[:300]}")
+    return result.get("structured_output") or result.get("result")
+
+
+def analyze(transcript: str, student: str, date: str, cfg: dict) -> dict:
+    """Конспект занятия. Ошибка — урок повторится при следующем запуске (расшифровка в кэше)."""
+    out = run_claude(ANALYSIS_PROMPT, f"Занятие с учеником {student} от {date}.\n\n"
+                                      f"Расшифровка:\n{transcript}", cfg, schema=ANALYSIS_SCHEMA)
+    if isinstance(out, str):
+        out = json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", out.strip()))
+    a = {"lesson_title": "", "summary": "", "topics": [], "key_points": [], "homework": [],
+         "review_questions": [], "student_notes": "", **out}
+    a["topics"] = [{"title": str(t.get("title", "")), "start": str(t.get("start") or "00:00:00"),
+                    "details": str(t.get("details", ""))} for t in a["topics"] if isinstance(t, dict)]
+    log.info("Claude: конспект готов (модель %s)", cfg["claude_model"])
+    return a
 
 
 # ---------------------------------------------------------------- документы
@@ -781,18 +847,28 @@ def students_list(g: Google, cfg: dict) -> list[tuple[str, str]]:
             if len(r) > max(i, n) and r[i].strip() and r[n].strip()]
 
 
-def find_student(students: list[tuple[str, str]], name: str) -> list[tuple[str, str]]:
-    return [s for s in students if s[1].casefold() == name.strip().casefold()]
+def find_student(students: list[tuple[str, str]], name: str,
+                 aliases: dict | None = None) -> list[tuple[str, str]]:
+    """Сначала соответствие из student_aliases, затем точное совпадение вместе с эмодзи; если его
+    нет — по имени без эмодзи, но только когда такое имя в Students одно."""
+    alias = next((v for k, v in (aliases or {}).items() if name_key(k) == name_key(name)), None)
+    if alias:
+        return [s for s in students if s[0] == alias.strip()]
+    exact = [s for s in students if name_key(s[1]) == name_key(name)]
+    if exact:
+        return exact
+    plain = name_key(plain_name(name))
+    return [s for s in students if name_key(plain_name(s[1])) == plain] if plain else []
 
 
 def ask_question(g: Google, cfg: dict, question: str) -> bool:
     """Строка в Open Questions (лист Questions); повторно тот же вопрос не добавляется."""
-    ssid = cfg["open_questions_sheet_id"]
-    header, rows = g.table(ssid, "Questions")
+    ssid, tab = cfg["open_questions_sheet_id"], cfg["open_questions_tab"]
+    header, rows = g.table(ssid, tab)
     q = header.index("Question")
     if any(len(r) > q and r[q] == question for r in rows):
         return False
-    g.append_by_header(ssid, "Questions", {"Created": dt.date.today().isoformat(),
+    g.append_by_header(ssid, tab, {"Created": dt.date.today().isoformat(),
                                            "Area": "lesson-helper", "Question": question,
                                            "Status": "open"})
     return True
@@ -807,9 +883,36 @@ def log_has(g: Google, cfg: dict, folder_id: str) -> bool:
     return any(folder_id in cell for r in rows for cell in r)
 
 
+def log_lesson_on(g: Google, cfg: dict, date: str, sid: str) -> list[int]:
+    """Номера строк Log, где у ученика уже есть урок за этот день (из любого источника)."""
+    ss = cfg["students_sheet_id"]
+    rows = g.sheets.spreadsheets().values().get(
+        spreadsheetId=ss, range="'Log'", valueRenderOption="UNFORMATTED_VALUE",
+        dateTimeRenderOption="SERIAL_NUMBER").execute().get("values", [])
+    if not rows:
+        return []
+    hdr = rows[0]
+    di, si, ti = hdr.index("Date"), hdr.index("Student ID"), hdr.index("Type")
+    out = []
+    for n, r in enumerate(rows[1:], 2):
+        r = r + [""] * (len(hdr) - len(r))
+        d = r[di]
+        if isinstance(d, (int, float)):
+            d = (dt.date(1899, 12, 30) + dt.timedelta(days=int(d))).isoformat()
+        if str(d).strip()[:10] == date and str(r[si]).strip() == sid and \
+                str(r[ti]).strip().lower() == "lesson":
+            out.append(n)
+    return out
+
+
 def log_lesson(g: Google, cfg: dict, date: str, sid: str, minutes: int | None, lfolder: str) -> bool:
-    """Строка урока в журнал Log. Ключ от дублей — ссылка на папку урока."""
+    """Строка урока в журнал Log. Не добавляется, если эта папка урока уже в журнале или у ученика
+    за этот день уже есть урок (например, внесённый вручную) — чтобы баланс не списался дважды."""
     if log_has(g, cfg, lfolder):
+        return False
+    if same := log_lesson_on(g, cfg, date, sid):
+        log.warning("%s %s: в Log уже есть урок за этот день (строка %s) — не добавляю. "
+                    "Папка урока: %s", date, sid, ", ".join(map(str, same)), folder_url(lfolder))
         return False
     g.append_by_header(cfg["students_sheet_id"], "Log", {
         "Date": date, "Student ID": sid, "Type": "lesson", "Duration (min)": minutes,
@@ -823,9 +926,7 @@ def student_folder(g: Google, root: str, name: str, sid: str | None) -> str:
     if not sid:
         return g.folder(name, root)
     want = student_label(name, sid)
-    folders = g.children(root, FOLDER_MIME)
-    f = next((x for x in folders if title_id(x["name"]) == sid), None) or \
-        next((x for x in folders if x["name"].casefold() == name.casefold()), None)
+    f = next((x for x in g.children(root, FOLDER_MIME) if title_id(x["name"]) == sid), None)
     if not f:
         return g.folder(want, root)
     if f["name"] != want:
@@ -839,8 +940,7 @@ def student_tab(g: Google, ssid: str, name: str, sid: str | None) -> str:
     if sid:
         titles = [x["properties"]["title"] for x in
                   g.sheets.spreadsheets().get(spreadsheetId=ssid).execute()["sheets"]]
-        old = next((t for t in titles if title_id(t) == sid), None) or \
-            next((t for t in titles if t.casefold() == name.casefold()), None)
+        old = next((t for t in titles if title_id(t) == sid), None)
         if old and old != want:
             g.rename_tab(ssid, old, want)
     g.ensure_student_tab(ssid, want)
@@ -852,9 +952,7 @@ def student_playlist(g: Google, name: str, sid: str | None) -> str:
         return g.playlist_for(f"Занятия — {name}")
     want = student_label(name, sid)
     pls = g.playlists()
-    pl = next((p for p in pls if title_id(p["snippet"]["title"]) == sid), None) or \
-        next((p for p in pls if p["snippet"]["title"].casefold()
-              in (f"занятия — {name}".casefold(), name.casefold())), None)
+    pl = next((p for p in pls if title_id(p["snippet"]["title"]) == sid), None)
     if not pl:
         return g.playlist_for(want)
     if pl["snippet"]["title"] != want:
@@ -864,7 +962,7 @@ def student_playlist(g: Google, name: str, sid: str | None) -> str:
 
 def finish(g: Google, cfg: dict, start: dt.datetime, end: dt.datetime, segs, duration: float,
            video: dict | None) -> dict:
-    """Ученик по календарю → Gemini → Google Диск → таблица → YouTube."""
+    """Ученик по календарю → Claude → Google Диск → таблица → YouTube."""
     from zoneinfo import ZoneInfo
 
     vid = video["id"] if video else None
@@ -877,7 +975,7 @@ def finish(g: Google, cfg: dict, start: dt.datetime, end: dt.datetime, segs, dur
     sid_ = None                       # Student ID из листа Students
     bound = ev is not None            # урок привязан к ученику
     if ev and cfg.get("students_sheet_id"):
-        found = find_student(students_list(g, cfg), student)
+        found = find_student(students_list(g, cfg), student, cfg.get("student_aliases"))
         if len(found) == 1:
             sid_, student = found[0]
         else:
@@ -885,8 +983,11 @@ def finish(g: Google, cfg: dict, start: dt.datetime, end: dt.datetime, segs, dur
             why = ("нет в листе Students" if not found else
                    "в листе Students несколько: " + ", ".join(i for i, _ in found))
             if cfg.get("open_questions_sheet_id"):
-                ask_question(g, cfg, f"Урок {date} {time_range}: ученик «{student}» из календаря — "
-                                     f"{why}. К кому привязать урок?")
+                try:
+                    ask_question(g, cfg, f"Урок {date} {time_range}: ученик «{student}» из календаря — "
+                                         f"{why}. К кому привязать урок?")
+                except Exception as e:  # noqa: BLE001 — вопрос не записался, но урок обработаем
+                    log.error("Не удалось записать вопрос в Open Questions: %s", e)
             log.warning("%s: ученик «%s» — %s; урок не привязан, кладу в «%s»",
                         date, student, why, cfg["unknown_student"])
     label = student_label(student, sid_) if bound else cfg["unknown_student"]
@@ -895,17 +996,19 @@ def finish(g: Google, cfg: dict, start: dt.datetime, end: dt.datetime, segs, dur
         return {"status": "done", "student": student, "reason": "в записи не найдено речи"}
     transcript = "\n".join(f"[{hms(s)}] {t}" for s, _, t in segs)
 
-    # 1. Анализ Gemini
+    # 1. Конспект (Claude)
     a = analyze(transcript, student, date, cfg)
 
     # 2. Google Диск: папка ученика, расшифровка, конспект
     root = g.folder(cfg["drive_root_folder"], "root")
     sfolder = student_folder(g, root, student, sid_) if bound else g.folder(label, root)
     lfolder = lesson_folder(g, sfolder, date, f"{lstart:%H-%M}")
-    t_url = g.html_doc(f"{date} {lstart:%H-%M} {student} — расшифровка",
-                       transcript_html(segs, student, date, vid), lfolder)
-    n_url = g.html_doc(f"{date} {lstart:%H-%M} {student} — конспект",
-                       notes_html(a, student, date, time_range, vid, t_url), lfolder)
+    # Повторная обработка (после сбоя) перезаписывает те же документы, а не создаёт новые
+    doc = lambda tid: f"https://docs.google.com/document/d/{tid}"
+    t_url = doc(g.upsert_html_doc(f"{date} {lstart:%H-%M} {student} — расшифровка",
+                                  transcript_html(segs, student, date, vid), lfolder))
+    n_url = doc(g.upsert_html_doc(f"{date} {lstart:%H-%M} {student} — конспект",
+                                  notes_html(a, student, date, time_range, vid, t_url), lfolder))
 
     # 3. Таблица статистики тем
     sid = g.stats_sheet(cfg["stats_sheet_name"], root)
@@ -916,7 +1019,10 @@ def finish(g: Google, cfg: dict, start: dt.datetime, end: dt.datetime, segs, dur
         else (lambda t: t["start"])
     rows = [[date, t["title"], moment(t), f'=HYPERLINK("{n_url}","конспект")'] for t in a["topics"]] or \
            [[date, "(темы не выделены)", "", f'=HYPERLINK("{n_url}","конспект")']]
-    g.append_topics(sid, tab, rows)
+    if any(d == n_url.rsplit("/", 1)[1] for _, _, d in g.read_topics(sid, tab)):
+        log.info("%s: темы этого урока уже в «%s» — не дублирую", label, cfg["stats_sheet_name"])
+    else:
+        g.append_topics(sid, tab, rows)
     if bound and student != cfg["unknown_student"]:
         try:
             update_student_stats(g, student, sfolder, sid, tab)
@@ -935,7 +1041,9 @@ def finish(g: Google, cfg: dict, start: dt.datetime, end: dt.datetime, segs, dur
         title = a.get("lesson_title") or (a["topics"][0]["title"] if a["topics"] else "занятие")
         g.rename_video(video, f"{date} {student} — {title}")
     if video and cfg["add_to_playlist"] and bound and student != cfg["unknown_student"]:
-        g.add_to_playlist(student_playlist(g, student, sid_), vid)
+        pl = student_playlist(g, student, sid_)
+        if not g.in_playlist(pl, vid):
+            g.add_to_playlist(pl, vid)
 
     return {"status": "done", "student": student, "student_id": sid_, "bound": bound,
             "date": date, "notes": n_url, "folder": folder_url(lfolder),
@@ -1008,7 +1116,7 @@ def student_stats_html(student: str, lessons: list[dict], rows: list[tuple]) -> 
 
     notes = [l for l in reversed(lessons) if l.get("notes")]
     parts.append("<h2>Трудности и ошибки</h2>")
-    parts.append("<p><i>Из раздела «Заметки об ученике» в конспектах (анализ Gemini), "
+    parts.append("<p><i>Из раздела «Заметки об ученике» в конспектах (анализ Claude), "
                  "сначала последние уроки.</i></p>")
     parts.append("".join(f"<p><b>{link(l)}</b>: {e(l['notes'])}</p>" for l in notes)
                  or "<p>Пока нет заметок.</p>")
@@ -1288,7 +1396,7 @@ def cmd_run(cfg: dict, force: bool = False) -> None:
         st = b["snippet"].get("actualStartTime")
         if not st or parse_time(st) < since:
             continue
-        if state.get(vid, {}).get("status") in ("done", "failed"):
+        if state.get(vid, {}).get("status") in ("done", "failed", "skipped"):
             # обработано (например, по YouTube до того, как запись OBS появилась) — запись не нужна
             if state[vid]["status"] == "done":
                 local = matching_recording(parse_time(st), recordings)
@@ -1305,7 +1413,7 @@ def cmd_run(cfg: dict, force: bool = False) -> None:
               if b["snippet"].get("actualStartTime")]
     for path, start, end in recordings:
         key = f"local:{path.name}"
-        if not path.exists() or state.get(key, {}).get("status") in ("done", "failed"):
+        if not path.exists() or state.get(key, {}).get("status") in ("done", "failed", "skipped"):
             continue
         if any(abs(s - start) <= dt.timedelta(minutes=5) for s in starts):
             continue  # у записи есть трансляция — она обработана выше
@@ -1330,14 +1438,15 @@ def cmd_status(cfg: dict) -> None:
         end = parse_time(b["snippet"].get("actualEndTime") or st)
         ev = g.lesson_event(start, end, cfg)
         who = student_name(ev["summary"]) if ev else cfg["unknown_student"]
-        mark = {"postponed": f"ждёт ночи ({cfg['process_hours']})"}.get(state.get(b["id"], {}).get("status"), state.get(b["id"], {}).get("status")) or ("пропуск (до start_from)" if start < since else "новая")
+        mark = {"postponed": f"ждёт ночи ({cfg['process_hours']})",
+                "skipped": "пропущен вручную"}.get(state.get(b["id"], {}).get("status"), state.get(b["id"], {}).get("status")) or ("пропуск (до start_from)" if start < since else "новая")
         print(f"{start.astimezone(tz):%Y-%m-%d %H:%M}  {b['id']}  {who:<15} {mark}  | {b['snippet']['title']}")
 
 
 def cmd_check(cfg: dict) -> None:
     ok = True
     files = [(CLIENT_SECRET, "client_secret.json из Google Cloud"),
-             (GEMINI_KEY_FILE, "ключ Gemini API")]
+             (CLAUDE_TOKEN_FILE, "токен подписки Claude (claude setup-token)")]
     files += [(a["token"], f"доступ: {a['title']} (helper.sh auth)") for a in ACCESS.values()]
     for f, what in files:
         print(f"{'✓' if f.exists() else '✗'} {what}: {f}")
@@ -1353,23 +1462,12 @@ def cmd_check(cfg: dict) -> None:
         except Exception as e:  # noqa: BLE001
             ok = False
             print(f"✗ Google: {e}")
-    if GEMINI_KEY_FILE.exists():
-        try:
-            from google import genai
-            client = genai.Client(api_key=GEMINI_KEY_FILE.read_text().strip(),
-                                  http_options=genai.types.HttpOptions(timeout=30_000))
-            for model in [cfg["gemini_model"]] + cfg.get("gemini_fallback_models", []):
-                try:
-                    r = client.models.generate_content(model=model, contents="Ответь одним словом: работает?")
-                    print(f"✓ Gemini ({model}): {r.text.strip()[:40]}")
-                    break
-                except Exception as e:  # noqa: BLE001
-                    print(f"  … {model} сейчас недоступна ({str(e)[:60]}), пробую следующую")
-            else:
-                raise RuntimeError("ни одна модель не ответила")
-        except Exception as e:  # noqa: BLE001
-            ok = False
-            print(f"✗ Gemini: {e}")
+    try:
+        r = run_claude("Отвечай одним словом.", "Работает?", cfg, timeout=120)
+        print(f"✓ Claude ({cfg['claude_model']}): {str(r).strip()[:40]}")
+    except Exception as e:  # noqa: BLE001
+        ok = False
+        print(f"✗ Claude: {e}")
     print("\nВсё готово." if ok else "\nЕсть что настроить (см. ✗ выше).")
 
 
