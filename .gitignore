@@ -10,3 +10,4 @@ helper.log
 __pycache__/
 *.pyc
 cache/
+claude_token.txt

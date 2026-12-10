@@ -4,4 +4,3 @@ nvidia-cudnn-cu12==9.*
 yt-dlp
 google-api-python-client
 google-auth-oauthlib
-google-genai
