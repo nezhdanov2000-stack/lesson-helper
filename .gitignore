@@ -11,3 +11,5 @@ __pycache__/
 *.pyc
 cache/
 claude_token.txt
+obs_state.json
+.obs.lock

@@ -7,6 +7,9 @@
   helper.sh run      — обработать новые завершённые трансляции (запускается по таймеру)
   helper.sh run --now — то же, не дожидаясь ночного окна (process_hours)
   helper.sh prepare  — только подготовить следующую трансляцию (таймер каждые 2 минуты)
+  helper.sh obs      — включить/выключить трансляцию в OBS по календарю (таймер каждую минуту)
+  helper.sh obs extend [минуты] — продлить текущее занятие (по умолчанию на 15 минут)
+  helper.sh obs status — что помощник сделает с OBS сейчас и дальше
   helper.sh migrate-folders [--dry-run] — один раз: разложить старые документы по папкам уроков
                                           <Ученик>/Занятия/<дата> и собрать «Статистику ученика»
   helper.sh migrate-ids [--dry-run]     — один раз: названия «Имя (S-xxx)» по листу Students
@@ -47,6 +50,8 @@ CLAUDE_TOKEN_FILE = BASE / "claude_token.txt"
 STATE_FILE = BASE / "state.json"
 LOCK_FILE = BASE / ".lock"
 LOG_FILE = BASE / "helper.log"
+OBS_STATE_FILE = BASE / "obs_state.json"
+OBS_LOCK_FILE = BASE / ".obs.lock"
 # Готовые расшифровки ждут здесь, пока Claude недоступен, чтобы не нагружать видеокарту повторно
 CACHE_DIR = BASE / "cache"
 
@@ -57,6 +62,9 @@ ACCESS = {
         "title": "YouTube",
         "scopes": ["https://www.googleapis.com/auth/youtube.force-ssl"],  # список трансляций, названия, плейлисты
         "token": BASE / "token_youtube.json",
+        # Свой ключ приложения: с общим ключом вход в YouTube (канал-бренд) отзывал
+        # доступ к Календарю и Диску и наоборот. Нет файла — берётся общий.
+        "client": BASE / "client_secret_youtube.json",
     },
     "workspace": {
         "title": "Календарь и Диск",
@@ -110,6 +118,14 @@ DEFAULT_CONFIG = {
     # max_wait_hours (например, компьютер ночью был выключен), обрабатывается в любое время.
     "process_hours": "",
     "max_wait_hours": 24,
+    # Трансляция в OBS по календарю (helper.sh obs). OBS → Tools → WebSocket Server Settings →
+    # Enable WebSocket server; пароль помощник читает из настроек OBS сам.
+    "obs_auto": False,
+    "obs_start_after_min": 1,       # включить через столько минут после начала занятия
+    "obs_stop_before_end_min": 1,   # выключить за столько минут до конца (отрицательное — после)
+    "obs_warn_min": 3,              # предупредить до выключения
+    "obs_extend_min": 15,           # на сколько продлевает кнопка «Продлить»
+    "obs_ws_config": "",            # путь к config.json obs-websocket (пусто — найти самому)
 }
 
 VIDEO_EXT = {".mp4", ".mkv", ".mov", ".flv", ".ts"}
@@ -227,6 +243,12 @@ class NeedLogin(RuntimeError):
     pass
 
 
+def client_secret(kind: str) -> Path:
+    """Ключ приложения для входа: свой у доступа, если файл есть, иначе общий."""
+    own = ACCESS[kind].get("client")
+    return own if own and own.exists() else CLIENT_SECRET
+
+
 def google_creds(kind: str, interactive: bool = False):
     from google.auth.exceptions import RefreshError
     from google.auth.transport.requests import Request
@@ -253,10 +275,13 @@ def google_creds(kind: str, interactive: bool = False):
         if not interactive:
             raise NeedLogin(f"Нет доступа к «{acc['title']}»")
         from google_auth_oauthlib.flow import InstalledAppFlow
-        if not CLIENT_SECRET.exists():
-            sys.exit(f"Нет файла {CLIENT_SECRET} — скачай его из Google Cloud (см. README).")
+        secret = client_secret(kind)
+        if not secret.exists():
+            sys.exit(f"Нет файла {secret} — скачай его из Google Cloud (см. README).")
         print(f"\n=== Вход: {acc['title']} ===")
-        flow = InstalledAppFlow.from_client_secrets_file(str(CLIENT_SECRET), acc["scopes"])
+        if secret == CLIENT_SECRET and "client" in acc:
+            print(f"(Нет {acc['client'].name} — вход через общий ключ, см. README)")
+        flow = InstalledAppFlow.from_client_secrets_file(str(secret), acc["scopes"])
         creds = flow.run_local_server(
             port=0, open_browser=True,
             authorization_prompt_message="Если браузер не открылся, открой ссылку: {url}",
@@ -379,23 +404,24 @@ class Google:
         return b["id"]
 
     # ---- Календарь
-    def lesson_event(self, start: dt.datetime, end: dt.datetime, cfg: dict) -> dict | None:
-        early = dt.timedelta(minutes=cfg["early_start_minutes"])
+    def lesson_events(self, t0: dt.datetime, t1: dt.datetime, cfg: dict) -> list[dict]:
+        """Зелёные события (занятия) со временем начала из всех календарей."""
         # Занятия бывают в разных календарях (основной, календарь платформы занятий и т. п.)
         calendars = [c["id"] for c in self.cal.calendarList().list().execute().get("items", [])
                      if c.get("selected", True) and "holiday" not in c["id"]] or ["primary"]
         events = []
         for cal_id in calendars:
             events += self.cal.events().list(
-                calendarId=cal_id,
-                timeMin=(start - dt.timedelta(hours=6)).isoformat(),
-                timeMax=(end + dt.timedelta(hours=6)).isoformat(),
+                calendarId=cal_id, timeMin=t0.isoformat(), timeMax=t1.isoformat(),
                 singleEvents=True, orderBy="startTime", maxResults=100,
             ).execute().get("items", [])
+        return [ev for ev in events
+                if ev.get("colorId") == cfg["lesson_color_id"] and "dateTime" in ev.get("start", {})]
+
+    def lesson_event(self, start: dt.datetime, end: dt.datetime, cfg: dict) -> dict | None:
+        early = dt.timedelta(minutes=cfg["early_start_minutes"])
         best, best_overlap = None, dt.timedelta(0)
-        for ev in events:
-            if ev.get("colorId") != cfg["lesson_color_id"] or "dateTime" not in ev.get("start", {}):
-                continue
+        for ev in self.lesson_events(start - dt.timedelta(hours=6), end + dt.timedelta(hours=6), cfg):
             ev_start = parse_time(ev["start"]["dateTime"])
             ev_end = parse_time(ev["end"]["dateTime"])
             # Трансляция должна НАЧАТЬСЯ во время занятия (или чуть раньше него),
@@ -1443,11 +1469,206 @@ def cmd_status(cfg: dict) -> None:
         print(f"{start.astimezone(tz):%Y-%m-%d %H:%M}  {b['id']}  {who:<15} {mark}  | {b['snippet']['title']}")
 
 
+# ---------------------------------------------------------------- OBS по календарю
+def obs_client(cfg: dict):
+    """Подключение к OBS (obs-websocket). None — OBS закрыт или сервер выключен."""
+    import glob
+    import obsws_python as obs
+    logging.getLogger("obsws_python").setLevel(logging.WARNING)  # иначе пишет пароль в журнал
+    paths = [cfg["obs_ws_config"]] if cfg.get("obs_ws_config") else (
+        glob.glob(str(HOME / "snap/obs-studio/*/.config/obs-studio/plugin_config/obs-websocket/config.json"))
+        + glob.glob(str(HOME / ".config/obs-studio/plugin_config/obs-websocket/config.json"))
+        + glob.glob(str(HOME / ".var/app/com.obsproject.Studio/config/obs-studio/plugin_config/"
+                        "obs-websocket/config.json")))
+    confs = []
+    for p in paths:
+        try:
+            c = json.loads(Path(p).expanduser().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if c.get("server_enabled"):
+            confs.append((Path(p).expanduser().stat().st_mtime, c))
+    if not confs:
+        return None
+    c = max(confs, key=lambda x: x[0])[1]
+    try:
+        return obs.ReqClient(host="localhost", port=c.get("server_port", 4455),
+                             password=c.get("server_password", "") if c.get("auth_required", True) else "",
+                             timeout=5)
+    except Exception:  # noqa: BLE001 — OBS не запущен
+        return None
+
+
+def obs_state() -> dict:
+    if OBS_STATE_FILE.exists():
+        return json.loads(OBS_STATE_FILE.read_text(encoding="utf-8"))
+    return {}
+
+
+def save_obs_state(st: dict) -> None:
+    OBS_STATE_FILE.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def obs_window(ev: dict, cfg: dict, st: dict) -> tuple[dt.datetime, dt.datetime]:
+    """Когда включать и выключать трансляцию для занятия (с учётом продления)."""
+    start = parse_time(ev["start"]["dateTime"]) + dt.timedelta(minutes=cfg["obs_start_after_min"])
+    stop = (parse_time(ev["end"]["dateTime"]) - dt.timedelta(minutes=cfg["obs_stop_before_end_min"])
+            + dt.timedelta(minutes=st.get("extend", {}).get(ev["id"], 0)))
+    return start, stop
+
+
+def obs_warn(ev: dict, stop: dt.datetime, cfg: dict) -> None:
+    """Уведомление перед выключением с кнопкой «Продлить» (ждёт ответа в фоне)."""
+    import subprocess
+    from zoneinfo import ZoneInfo
+    tz = ZoneInfo(cfg["timezone"])
+    text = (f"«{ev.get('summary', 'Занятие')}»: трансляция и запись выключатся в "
+            f"{stop.astimezone(tz):%H:%M}. Продлить: helper.sh obs extend")
+    mins = cfg["obs_extend_min"]
+    script = (f'a=$(notify-send -u critical -a "Помощник занятий" -w '
+              f'-A "extend=Продлить на {mins} мин" "Занятие заканчивается" "$1"); '
+              f'[ "$a" = extend ] && "$2" obs extend {mins}')
+    try:
+        subprocess.Popen(["bash", "-c", script, "obs-warn", text, str(BASE / "helper.sh")],
+                         start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        notify("Занятие заканчивается", text)
+
+
+def obs_stop(client, g: "Google | None") -> None:
+    """Выключить трансляцию и запись; трансляцию на YouTube завершить сразу."""
+    import time
+    if client.get_stream_status().output_active:
+        client.stop_stream()
+    if client.get_record_status().output_active:
+        client.stop_record()
+    for _ in range(20):  # ждём, пока OBS действительно остановится
+        if not client.get_stream_status().output_active and not client.get_record_status().output_active:
+            break
+        time.sleep(1)
+    if g is None:
+        return
+    # С автостопом YouTube закрывает трансляцию сам, но не сразу. Если следующее занятие
+    # начнётся раньше, поток уйдёт в старую трансляцию — поэтому завершаем её явно.
+    try:
+        for b in g.yt.liveBroadcasts().list(part="id,status", broadcastStatus="active",
+                                            maxResults=10).execute().get("items", []):
+            if b["status"].get("lifeCycleStatus") == "live":
+                g.yt.liveBroadcasts().transition(broadcastStatus="complete", id=b["id"],
+                                                 part="id").execute()
+                log.info("OBS: трансляция %s на YouTube завершена", b["id"])
+    except Exception as e:  # noqa: BLE001
+        log.warning("OBS: не удалось завершить трансляцию на YouTube: %s", e)
+
+
+def obs_plan(events: list[dict], now: dt.datetime, cfg: dict, st: dict) -> tuple[dict | None, dict | None]:
+    """Текущее занятие (внутри окна трансляции) и следующее."""
+    current = nxt = None
+    for ev in sorted(events, key=lambda e: e["start"]["dateTime"]):
+        start, stop = obs_window(ev, cfg, st)
+        if start <= now < stop and current is None:
+            current = ev
+        elif now < start and nxt is None:
+            nxt = ev
+    return current, nxt
+
+
+def cmd_obs(cfg: dict, args: list[str]) -> None:
+    from zoneinfo import ZoneInfo
+    tz = ZoneInfo(cfg["timezone"])
+    now = dt.datetime.now(dt.timezone.utc)
+    with open(OBS_LOCK_FILE, "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        st = obs_state()
+        if args and args[0] == "extend":
+            ev_id = st.get("active_event")
+            if not ev_id:
+                print("Сейчас нет занятия, которое ведёт помощник — продлевать нечего.")
+                return
+            mins = int(args[1]) if len(args) > 1 else cfg["obs_extend_min"]
+            st.setdefault("extend", {})[ev_id] = st.get("extend", {}).get(ev_id, 0) + mins
+            st.setdefault("warned", {}).pop(ev_id, None)
+            save_obs_state(st)
+            stop = parse_time(st["active_end"]) + dt.timedelta(minutes=st["extend"][ev_id])
+            msg = f"Продлено на {mins} мин: выключу в {stop.astimezone(tz):%H:%M}"
+            print(msg)
+            notify("Занятие продлено", msg)
+            return
+        if not cfg.get("obs_auto") and not (args and args[0] == "status"):
+            return
+        g = Google()
+        events = g.lesson_events(now - dt.timedelta(hours=6), now + dt.timedelta(hours=18), cfg)
+        current, nxt = obs_plan(events, now, cfg, st)
+        client = obs_client(cfg)
+        if args and args[0] == "status":
+            print(f"Автоматика: {'включена' if cfg.get('obs_auto') else 'выключена (obs_auto)'}")
+            print(f"OBS: {'на связи' if client else 'нет связи (закрыт или WebSocket выключен)'}")
+            if client:
+                print(f"  трансляция: {'идёт' if client.get_stream_status().output_active else 'нет'}, "
+                      f"запись: {'идёт' if client.get_record_status().output_active else 'нет'}")
+            for name, ev in (("Сейчас", current), ("Дальше", nxt)):
+                if ev:
+                    a, b = obs_window(ev, cfg, st)
+                    print(f"{name}: {ev.get('summary')} — включу {a.astimezone(tz):%d.%m %H:%M}, "
+                          f"выключу {b.astimezone(tz):%H:%M}")
+            return
+        if client is None:
+            if current and st.get("no_obs_notified") != current["id"]:
+                notify("Открой OBS", f"Идёт занятие «{current.get('summary')}», а OBS не отвечает — "
+                                     "трансляция и запись не включены.")
+                st["no_obs_notified"] = current["id"]
+                save_obs_state(st)
+            return
+        streaming = client.get_stream_status().output_active
+        recording = client.get_record_status().output_active
+        active = st.get("active_event")
+
+        # Занятие, которое вёл помощник, закончилось (или началось следующее) — выключаем
+        if active and (current is None or current["id"] != active):
+            if streaming or recording:
+                log.info("OBS: выключаю трансляцию и запись (занятие закончилось)")
+                obs_stop(client, g)
+                streaming = recording = False
+            st.pop("active_event", None)
+            st.pop("active_end", None)
+
+        if current:
+            cid = current["id"]
+            if st.get("active_event") != cid and cid not in st.get("handled", []):
+                if streaming:  # включено вручную — дальше ведём сами
+                    log.info("OBS: трансляция уже идёт, веду её как «%s»", current.get("summary"))
+                else:
+                    log.info("OBS: включаю трансляцию и запись — «%s»", current.get("summary"))
+                    try:
+                        g.ensure_next_broadcast(cfg)
+                    except Exception as e:  # noqa: BLE001
+                        log.warning("OBS: не удалось подготовить трансляцию на YouTube: %s", e)
+                    client.start_stream()
+                if not recording:
+                    client.start_record()
+                st["active_event"] = cid
+                st["active_end"] = (parse_time(current["end"]["dateTime"])
+                                    - dt.timedelta(minutes=cfg["obs_stop_before_end_min"])).isoformat()
+                # Включаем один раз: если остановил вручную посреди занятия — не включаем снова
+                st["handled"] = (st.get("handled", []) + [cid])[-50:]
+            if st.get("active_event") == cid:
+                _, stop = obs_window(current, cfg, st)
+                if now >= stop - dt.timedelta(minutes=cfg["obs_warn_min"]) \
+                        and st.get("warned", {}).get(cid) != stop.isoformat():
+                    obs_warn(current, stop, cfg)
+                    st.setdefault("warned", {})[cid] = stop.isoformat()
+        save_obs_state(st)
+
+
 def cmd_check(cfg: dict) -> None:
     ok = True
     files = [(CLIENT_SECRET, "client_secret.json из Google Cloud"),
              (CLAUDE_TOKEN_FILE, "токен подписки Claude (claude setup-token)")]
     files += [(a["token"], f"доступ: {a['title']} (helper.sh auth)") for a in ACCESS.values()]
+    for k, a in ACCESS.items():
+        if "client" in a:
+            print(f"{'✓' if a['client'].exists() else '!'} отдельный ключ для «{a['title']}»: "
+                  f"{a['client'] if a['client'].exists() else 'нет, используется общий (см. README)'}")
     for f, what in files:
         print(f"{'✓' if f.exists() else '✗'} {what}: {f}")
         ok &= f.exists()
@@ -1513,6 +1734,11 @@ def main() -> None:
         cmd_migrate_ids(cfg, dry_run="--dry-run" in sys.argv[2:])
     elif cmd == "migrate-folders":
         cmd_migrate_folders(cfg, dry_run="--dry-run" in sys.argv[2:])
+    elif cmd == "obs":
+        try:
+            cmd_obs(cfg, sys.argv[2:])
+        except NeedLogin as e:
+            log.error("%s — нужен повторный вход", e)
     elif cmd == "prepare":
         # Лёгкая проверка (таймер каждые 2 минуты): следующая трансляция должна быть готова,
         # даже если занятия идут одно за другим.

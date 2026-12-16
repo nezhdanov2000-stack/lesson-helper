@@ -1,0 +1,10 @@
+[Unit]
+Description=Lesson helper: start/stop OBS streaming by Google Calendar
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/lesson-helper/helper.sh obs
+TimeoutStartSec=90s
+# уведомление «Продлить» ждёт ответа в фоне — не убивать его вместе со службой
+KillMode=process

@@ -21,5 +21,8 @@
   "students_sheet_id": "",
   "open_questions_sheet_id": "",
   "open_questions_tab": "Current Questions",
-  "student_aliases": {}
+  "student_aliases": {},
+  "obs_auto": false,
+  "obs_start_after_min": 1,
+  "obs_stop_before_end_min": 1
 }

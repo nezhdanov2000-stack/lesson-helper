@@ -1,0 +1,9 @@
+[Unit]
+Description=Start/stop OBS streaming by the lesson calendar (every minute)
+
+[Timer]
+OnCalendar=*-*-* *:*:05
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

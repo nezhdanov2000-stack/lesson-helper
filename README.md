@@ -87,6 +87,31 @@ YouTube — единственная копия занятия, и если тр
 включён и не спать; если был выключен — запись обработается, когда подождёт `max_wait_hours`.
 Обработать сразу: `./helper.sh run --now`. Следующая трансляция на YouTube готовится всегда.
 
+### Трансляция по календарю (по желанию)
+
+Помощник сам включает и выключает трансляцию и запись в OBS по зелёным событиям календаря
+(таймер `lesson-helper-obs.timer` каждую минуту):
+
+- через `obs_start_after_min` минут после начала занятия — включает трансляцию и запись;
+- за `obs_stop_before_end_min` минут до конца — выключает и сразу завершает трансляцию на YouTube;
+  за `obs_warn_min` минут до этого приходит уведомление с кнопкой «Продлить»
+  (или `./helper.sh obs extend [минуты]`);
+- занятия подряд — у каждого своя трансляция;
+- трансляцию, включённую вручную во время занятия, помощник ведёт и выключает сам;
+  вне занятий ничего не трогает; если во время занятия остановить вручную — снова не включит;
+- OBS закрыт — уведомление «Открой OBS». Настройки Stream и ключ трансляции не меняются.
+
+Один раз: OBS → **Tools → WebSocket Server Settings → Enable WebSocket server**, затем
+`"obs_auto": true` в `config.json` и таймер:
+
+```bash
+cp ~/lesson-helper/systemd/lesson-helper-obs.* ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now lesson-helper-obs.timer
+~/lesson-helper/helper.sh obs status
+```
+
+Пароль WebSocket помощник читает из настроек OBS на этом компьютере.
+
 ### Таблица учеников (по желанию)
 
 Если в `config.json` заданы `students_sheet_id` и `open_questions_sheet_id`, источником правды
@@ -153,6 +178,10 @@ cp ~/lesson-helper/config.example.json ~/lesson-helper/config.json   # попр�
    Помощник покажет уведомление на рабочем столе — достаточно снова выполнить `./helper.sh auth`.
 5. **Clients → Create client → Desktop app** → скачать JSON и сохранить как
    `~/lesson-helper/client_secret.json`.
+6. Ещё один **Desktop app** — отдельный ключ для YouTube, сохранить как
+   `~/lesson-helper/client_secret_youtube.json`. С одним общим ключом каждый вход в YouTube
+   (канал-бренд) отзывал доступ к Календарю и Диску и наоборот. Без этого файла помощник
+   работает с общим ключом. После добавления файла войти заново: `./helper.sh auth`.
 
 ### 2. Claude по подписке
 
@@ -187,6 +216,7 @@ mkdir -p ~/.config/systemd/user
 cp ~/lesson-helper/systemd/lesson-helper* ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now lesson-helper.timer lesson-helper-prepare.timer
+# по желанию — трансляция по календарю (см. выше): lesson-helper-obs.timer
 ```
 
 Таймер работает, пока вы вошли в систему. Чтобы работал и без входа: `loginctl enable-linger $USER`.
@@ -201,6 +231,9 @@ systemctl --user enable --now lesson-helper.timer lesson-helper-prepare.timer
 | `./helper.sh run` | обработать новые трансляции (с учётом `process_hours`) |
 | `./helper.sh run --now` | обработать сразу, не дожидаясь ночи |
 | `./helper.sh prepare` | только подготовить следующую трансляцию (таймер каждые 2 минуты) |
+| `./helper.sh obs` | включить/выключить трансляцию в OBS по календарю (таймер каждую минуту) |
+| `./helper.sh obs status` | что сейчас с OBS и когда помощник включит/выключит трансляцию |
+| `./helper.sh obs extend [минуты]` | продлить текущее занятие (по умолчанию на `obs_extend_min`) |
 | `./obs-auto-record.sh [папка]` | включить в OBS запасную запись (OBS закрыт) |
 | `./helper.sh migrate-ids [--dry-run]` | один раз: названия «Имя (S-xxx)» по листу Students, обработанные уроки — в Log |
 | `./helper.sh migrate-folders [--dry-run]` | один раз: перенести старые документы в папки уроков `<Ученик>/Занятия/<дата>/`, пустые «Конспекты»/«Расшифровки» — в корзину, собрать «Статистику ученика» (`--dry-run` — только показать) |
@@ -237,6 +270,12 @@ systemctl --user enable --now lesson-helper.timer lesson-helper-prepare.timer
 | `process_hours` | пусто | когда расшифровывать, например `01:00-08:00` (пусто — сразу после урока) |
 | `max_wait_hours` | `24` | запись, ждущая дольше, обрабатывается в любое время (компьютер был выключен ночью) |
 | `orphan_recording_minutes` | `20` | через сколько минут обрабатывать запись, для которой нет трансляции |
+| `obs_auto` | `false` | включать и выключать трансляцию в OBS по календарю |
+| `obs_start_after_min` | `1` | через сколько минут после начала занятия включать |
+| `obs_stop_before_end_min` | `1` | за сколько минут до конца выключать (отрицательное — после конца) |
+| `obs_warn_min` | `3` | за сколько минут до выключения предупреждать |
+| `obs_extend_min` | `15` | на сколько продлевает кнопка «Продлить» |
+| `obs_ws_config` | пусто | путь к `config.json` obs-websocket (пусто — найти самому) |
 
 ## Частые проблемы
 
